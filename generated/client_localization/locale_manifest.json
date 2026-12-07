@@ -1,0 +1,40 @@
+{
+  "format_version": 2,
+  "default_language": "zh_cn",
+  "languages": [
+    {
+      "code": "zh_cn",
+      "display_name": "简体中文",
+      "binary_file": "locale_zh_cn.pb",
+      "bytes": 581529,
+      "sha256": "7aa06d800e43790febeaebdab0777d8c77598f7d539a5054791e28e91fcf1668",
+      "ui_total": 9688,
+      "ui_translated": 9688,
+      "ui_fallback_count": 0,
+      "tip_total": 625,
+      "tip_translated": 625,
+      "tip_fallback_count": 0,
+      "table_total": 1797,
+      "table_translated": 1797,
+      "table_fallback_count": 0,
+      "ui_untranslated_sample": []
+    },
+    {
+      "code": "en",
+      "display_name": "English",
+      "binary_file": "locale_en.pb",
+      "bytes": 628892,
+      "sha256": "a09407a04fdb3cf6b34a96024c0f46f3c8aefab0c495673135f520d6101296f9",
+      "ui_total": 9688,
+      "ui_translated": 9688,
+      "ui_fallback_count": 0,
+      "tip_total": 625,
+      "tip_translated": 625,
+      "tip_fallback_count": 0,
+      "table_total": 1797,
+      "table_translated": 1797,
+      "table_fallback_count": 0,
+      "ui_untranslated_sample": []
+    }
+  ]
+}
