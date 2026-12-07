@@ -1,0 +1,95 @@
+package lobby
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+type persistedState struct {
+	Schema           string                     `json:"schema"`
+	SavedAt          time.Time                  `json:"saved_at"`
+	Players          map[string]*PlayerAccount  `json:"players"`
+	ProcessedReceipt map[string]string          `json:"processed_receipts"`
+	SettledRooms     map[string]*SettleResponse `json:"settled_rooms"`
+}
+
+// SaveSnapshot atomically writes lobby state via temp file + fsync + rename.
+func (s *Service) SaveSnapshot() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	s.mu.RLock()
+	snap := persistedState{
+		Schema:           "lingfuduiyi.lobby.state.v1",
+		SavedAt:          time.Now().UTC(),
+		Players:          s.players,
+		ProcessedReceipt: s.processedReceipts,
+		SettledRooms:     s.settledRooms,
+	}
+	raw, err := json.MarshalIndent(snap, "", "  ")
+	s.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.stateFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := s.stateFile + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, s.stateFile)
+}
+
+func (s *Service) loadSnapshot() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(s.stateFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var snap persistedState
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap.Players != nil {
+		s.players = snap.Players
+		for _, p := range s.players {
+			p.ensureMaps()
+			if p.Token != "" {
+				s.tokenToPlayer[p.Token] = p.PlayerID
+			}
+		}
+	}
+	if snap.ProcessedReceipt != nil {
+		s.processedReceipts = snap.ProcessedReceipt
+	}
+	if snap.SettledRooms != nil {
+		s.settledRooms = snap.SettledRooms
+	}
+	return nil
+}
