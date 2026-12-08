@@ -216,6 +216,9 @@ func Validate() error {
 			return fmt.Errorf("invalid starter deck %s: %w", f, err)
 		}
 	}
+	if err := ValidateXuanmingAdditions(); err != nil {
+		return err
+	}
 	return nil
 }
 

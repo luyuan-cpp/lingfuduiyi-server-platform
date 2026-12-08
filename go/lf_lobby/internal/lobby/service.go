@@ -48,11 +48,23 @@ type PassProgress struct {
 	Expires      bool   `json:"expires"` // ALWAYS false
 }
 
+type LoadoutPreset struct {
+	Slot        int    `json:"slot"` // 1..7 free 3-in-1 presets
+	Name        string `json:"name"`
+	DeckID      string `json:"deck_id"`
+	SealID      string `json:"seal_id"`
+	FormationID string `json:"formation_id"`
+}
+
 type EquippedCosmetics struct {
 	BoardTheme  string `json:"board_theme"`
 	HeroSkin    string `json:"hero_skin"`
 	FXSkin      string `json:"fx_skin"`
 	CardBack    string `json:"card_back"`
+	CardFrame   string `json:"card_frame"`
+	Finisher    string `json:"finisher"`
+	TablePet    string `json:"table_pet"`
+	ShareFrame  string `json:"share_frame"`
 	Banner      string `json:"banner"`
 	MVPPose     string `json:"mvp_pose"`
 	Frame       string `json:"frame"`
@@ -69,12 +81,23 @@ type PlayerAccount struct {
 	Token               string                  `json:"token"`
 	Jade                int                     `json:"jade"`
 	Dust                int                     `json:"dust"`
+	Rating              int                     `json:"rating"`
 	AdFreeForever       bool                    `json:"ad_free_forever"`
+	AdWeekBucket        int                     `json:"ad_week_bucket"`
+	AdWeekUsed          int                     `json:"ad_week_used"`
+	LightCardExpiresAt  time.Time               `json:"light_card_expires_at"`
+	LightTrialWeek      int                     `json:"light_trial_week"`
+	LightTrialUsed      int                     `json:"light_trial_used"`
 	TrialBoardThemeOnce string                  `json:"trial_board_theme_once"`
+	TrialFinisherOnce   string                  `json:"trial_finisher_once"`
 	OwnedItems          map[string]bool         `json:"owned_items"`
 	CardCollection      map[string]int          `json:"card_collection"`
 	Decks               []PlayerDeck            `json:"decks"`
 	ActiveDeckID        string                  `json:"active_deck_id"`
+	ActiveSealID        string                  `json:"active_seal_id"`
+	ActiveFormationID   string                  `json:"active_formation_id"`
+	Loadouts            []LoadoutPreset         `json:"loadouts"`
+	ActiveLoadoutSlot   int                     `json:"active_loadout_slot"`
 	Equipped            EquippedCosmetics       `json:"equipped"`
 	ActivePassVolumeID  string                  `json:"active_pass_volume_id"`
 	PassProgressMap     map[string]*PassProgress `json:"pass_progress"`
@@ -104,6 +127,19 @@ func (p *PlayerAccount) ensureMaps() {
 	if p.UnlockedBadges == nil {
 		p.UnlockedBadges = map[string]bool{}
 	}
+	if p.Rating <= 0 {
+		p.Rating = fairplay.DefaultPlayerRating
+	}
+	if p.ActiveSealID == "" {
+		p.ActiveSealID = fairplay.FreeDaoSeals[0].ID
+	}
+	if p.ActiveFormationID == "" {
+		p.ActiveFormationID = fairplay.FreeFormations[0].ID
+	}
+	if len(p.Loadouts) == 0 {
+		p.Loadouts = defaultLoadouts()
+		p.ActiveLoadoutSlot = 1
+	}
 	p.Equipped.CombatBonus = 0
 }
 
@@ -130,13 +166,16 @@ type PartyVisualResonance struct {
 type LobbyRoom struct {
 	RoomID          string               `json:"room_id"`
 	RoomCode        string               `json:"room_code"`
-	Mode            string               `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial
+	Mode            string               `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial, stance_shift, escort_rescue
 	BoardID         string               `json:"board_id"`
 	BossID          string               `json:"boss_id"`
 	MinPlayers      int                  `json:"min_players"`
 	MaxPlayers      int                  `json:"max_players"`
 	HostPlayerID    string               `json:"host_player_id"`
 	Status          string               `json:"status"` // waiting, in_battle, settled
+	EnablePrep      bool                 `json:"enable_prep"`
+	BanSlots        int                  `json:"ban_slots"` // 0..3
+	HostFormationID string               `json:"host_formation_id"`
 	WeeklyAffix     fairplay.WeeklyAffix `json:"weekly_affix"`
 	Members         []RoomMember         `json:"members"`
 	PartyResonance  PartyVisualResonance `json:"party_resonance"`
@@ -251,6 +290,11 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/match/status", s.handleMatchStatus)
 	mux.HandleFunc("/api/v1/match/cancel", s.handleMatchCancel)
 	mux.HandleFunc("/api/v1/match/settle", s.handleMatchSettle)
+	mux.HandleFunc("/api/v1/xuanming/catalog", s.handleXuanmingCatalog)
+	mux.HandleFunc("/api/v1/loadouts", s.handleLoadouts)
+	mux.HandleFunc("/api/v1/loadouts/save", s.handleSaveLoadout)
+	mux.HandleFunc("/api/v1/trials/start", s.handleStartTrial)
+	mux.HandleFunc("/api/v1/social/celebrate", s.handleSocialCelebrate)
 	return withCORS(mux)
 }
 
@@ -379,10 +423,15 @@ func (s *Service) newPlayerLocked(playerID, nickname, channel string, now time.T
 		Token:              "lf_" + randomHex(16),
 		Jade:               300,
 		Dust:               400,
+		Rating:             fairplay.DefaultPlayerRating,
 		OwnedItems:         map[string]bool{},
 		CardCollection:     coll,
 		Decks:              decks,
 		ActiveDeckID:       "starter-f01",
+		ActiveSealID:       fairplay.FreeDaoSeals[0].ID,
+		ActiveFormationID:  fairplay.FreeFormations[0].ID,
+		Loadouts:           defaultLoadouts(),
+		ActiveLoadoutSlot:  1,
 		Equipped:           EquippedCosmetics{CombatBonus: 0},
 		ActivePassVolumeID: fairplay.PassVolumes[0].ID,
 		PassProgressMap:    passMap,
@@ -442,11 +491,20 @@ func (s *Service) buildProfileViewLocked(p *PlayerAccount, now time.Time) map[st
 		"token":                 p.Token,
 		"jade":                  p.Jade,
 		"dust":                  p.Dust,
+		"rating":                p.Rating,
 		"ad_free_forever":       p.AdFreeForever,
+		"ad_week_remaining":     s.weeklyAdRemainingLocked(p, now),
+		"light_card_active":     p.LightCardExpiresAt.After(now),
+		"light_trial_remaining": s.lightTrialRemainingLocked(p, now),
 		"trial_board_theme":     p.TrialBoardThemeOnce,
+		"trial_finisher":        p.TrialFinisherOnce,
 		"owned_items":           owned,
 		"equipped":              p.Equipped,
 		"active_deck_id":        p.ActiveDeckID,
+		"active_seal_id":        p.ActiveSealID,
+		"active_formation_id":   p.ActiveFormationID,
+		"active_loadout_slot":   p.ActiveLoadoutSlot,
+		"loadouts":              p.Loadouts,
 		"decks":                 p.Decks,
 		"owned_cards":           cards,
 		"active_pass_volume_id": p.ActivePassVolumeID,
@@ -484,7 +542,10 @@ func (s *Service) handleFairPlayAudit(w http.ResponseWriter, _ *http.Request) {
 		"weekly_affix":      fairplay.CurrentWeeklyAffix(now),
 		"current_season":    fairplay.CurrentSeasonBadge(now),
 		"season_badges":     fairplay.SeasonBadges,
-		"supported_modes":   []string{"coop_raid", "duel_pvp", "arena_table", "tutorial"},
+		"supported_modes":   []string{"coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue"},
+		"dao_seals":         fairplay.FreeDaoSeals,
+		"formations":        fairplay.FreeFormations,
+		"rotation_modes":    fairplay.FairRotationModes,
 		"min_room_players":  fairplay.MinRoomPlayers,
 		"max_room_players":  fairplay.MaxRoomPlayers,
 	})
@@ -921,6 +982,22 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 		if item.ID == "ad_free_forever_card" {
 			recipient.AdFreeForever = true
 		}
+		if item.Category == "light_card" {
+			now := s.nowFn()
+			base := now
+			if recipient.LightCardExpiresAt.After(base) {
+				base = recipient.LightCardExpiresAt
+			}
+			days := 30
+			upfrontJade := 180
+			if item.ID == "light_card_90d" {
+				days = 90
+				upfrontJade = 540
+				recipient.OwnedItems["frame_spring_lantern"] = true
+			}
+			recipient.LightCardExpiresAt = base.Add(time.Duration(days) * 24 * time.Hour)
+			recipient.Jade += upfrontJade // Upfront non-daily gift; zero login clock-in!
+		}
 		if item.Category == "pass_volume" {
 			pr := recipient.PassProgressMap[item.ID]
 			if pr == nil {
@@ -978,7 +1055,7 @@ func (s *Service) handleEquipCosmetic(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid_cosmetic", "invalid item")
 			return
 		}
-		if !p.OwnedItems[req.ItemID] && p.TrialBoardThemeOnce != req.ItemID {
+		if !p.OwnedItems[req.ItemID] && p.TrialBoardThemeOnce != req.ItemID && p.TrialFinisherOnce != req.ItemID {
 			s.mu.Unlock()
 			writeErr(w, http.StatusForbidden, "not_owned", "cosmetic not owned")
 			return
@@ -993,6 +1070,14 @@ func (s *Service) handleEquipCosmetic(w http.ResponseWriter, r *http.Request) {
 		p.Equipped.FXSkin = req.ItemID
 	case "card_back":
 		p.Equipped.CardBack = req.ItemID
+	case "card_frame":
+		p.Equipped.CardFrame = req.ItemID
+	case "finisher":
+		p.Equipped.Finisher = req.ItemID
+	case "table_pet":
+		p.Equipped.TablePet = req.ItemID
+	case "share_frame":
+		p.Equipped.ShareFrame = req.ItemID
 	case "banner":
 		p.Equipped.Banner = req.ItemID
 	case "mvp_pose":
@@ -1053,15 +1138,27 @@ func (s *Service) handleAdReward(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 		return
 	}
+	now := s.nowFn()
+	rem := s.weeklyAdRemainingLocked(p, now)
+	if rem <= 0 {
+		s.mu.Unlock()
+		writeErr(w, http.StatusTooManyRequests, "weekly_ad_pool_exhausted", "weekly voluntary ad pool (14/week) exhausted; resets Monday 05:00 UTC+8")
+		return
+	}
+	p.AdWeekUsed++
 	skipped := p.AdFreeForever && pl.SkippedByAdFree
 	switch pl.RewardType {
 	case "trial_board_skin":
 		p.TrialBoardThemeOnce = "board_theme_spring_wealth"
 		p.Equipped.BoardTheme = "board_theme_spring_wealth"
+	case "trial_finisher":
+		p.TrialFinisherOnce = "finisher_gold_toad"
+		p.Equipped.Finisher = "finisher_gold_toad"
 	case "post_match_jade_double":
 		p.Jade += pl.RewardAmount
 	}
 	jade := p.Jade
+	left := fairplay.WeeklyVoluntaryAdLimit - p.AdWeekUsed
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1070,6 +1167,7 @@ func (s *Service) handleAdReward(w http.ResponseWriter, r *http.Request) {
 		"ad_skipped_by_card": skipped,
 		"reward_type":        pl.RewardType,
 		"reward_amount":      pl.RewardAmount,
+		"weekly_remaining":   left,
 		"jade":               jade,
 		"combat_bonus":       0,
 	})
@@ -1151,17 +1249,6 @@ func (s *Service) handlePassClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "volume_not_found", "unknown pass volume")
 		return
 	}
-	var target *fairplay.PassTier
-	for i := range pv.Tiers {
-		if pv.Tiers[i].Tier == req.Tier {
-			target = &pv.Tiers[i]
-			break
-		}
-	}
-	if target == nil {
-		writeErr(w, http.StatusNotFound, "tier_not_found", "unknown pass tier")
-		return
-	}
 	s.mu.Lock()
 	p, authed := s.authPlayer(r)
 	if !authed {
@@ -1170,29 +1257,59 @@ func (s *Service) handlePassClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pr := p.PassProgressMap[pv.ID]
-	if pr == nil || pr.XP < target.XPRequired {
+	if pr == nil {
 		s.mu.Unlock()
 		writeErr(w, http.StatusBadRequest, "insufficient_xp", "not enough pass xp")
 		return
 	}
+	claimedSet := map[int]bool{}
 	for _, ct := range pr.ClaimedTiers {
-		if ct == req.Tier {
-			s.mu.Unlock()
-			writeErr(w, http.StatusConflict, "already_claimed", "tier already claimed")
-			return
+		claimedSet[ct] = true
+	}
+	claimedNow := []int{}
+	grantedItems := []string{}
+	jadeAdded := 0
+	for _, t := range pv.Tiers {
+		if req.Tier != 0 && t.Tier != req.Tier {
+			continue
+		}
+		if pr.XP < t.XPRequired {
+			if req.Tier != 0 {
+				s.mu.Unlock()
+				writeErr(w, http.StatusBadRequest, "insufficient_xp", "not enough pass xp")
+				return
+			}
+			continue
+		}
+		if claimedSet[t.Tier] {
+			if req.Tier != 0 {
+				s.mu.Unlock()
+				writeErr(w, http.StatusConflict, "already_claimed", "tier already claimed")
+				return
+			}
+			continue
+		}
+		pr.ClaimedTiers = append(pr.ClaimedTiers, t.Tier)
+		claimedSet[t.Tier] = true
+		claimedNow = append(claimedNow, t.Tier)
+		p.Jade += t.RewardJade
+		jadeAdded += t.RewardJade
+		if t.RewardItemID != "" {
+			p.OwnedItems[t.RewardItemID] = true
+			grantedItems = append(grantedItems, t.RewardItemID)
 		}
 	}
-	pr.ClaimedTiers = append(pr.ClaimedTiers, req.Tier)
-	p.Jade += target.RewardJade
-	if target.RewardItemID != "" {
-		p.OwnedItems[target.RewardItemID] = true
+	if len(claimedNow) == 0 {
+		s.mu.Unlock()
+		writeErr(w, http.StatusBadRequest, "nothing_claimable", "no eligible unclaimed tiers")
+		return
 	}
 	jade := p.Jade
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "volume_id": pv.ID, "tier": req.Tier,
-		"reward_item_id": target.RewardItemID, "reward_jade": target.RewardJade, "jade": jade, "combat_bonus": 0,
+		"ok": true, "volume_id": pv.ID, "claimed_tiers": claimedNow,
+		"granted_items": grantedItems, "reward_jade": jadeAdded, "jade": jade, "combat_bonus": 0,
 	})
 }
 
@@ -1313,7 +1430,7 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 		mode = "coop_raid"
 	}
 	switch mode {
-	case "coop_raid", "duel_pvp", "arena_table", "tutorial":
+	case "coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue":
 	default:
 		return nil, fmt.Errorf("unsupported mode: %s", mode)
 	}
@@ -1349,7 +1466,7 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 	}
 
 	maxP := fairplay.MaxRoomPlayers // 5 elastic max!
-	if mode == "duel_pvp" {
+	if mode == "duel_pvp" || mode == "stance_shift" {
 		maxP = 2
 	} else if mode == "tutorial" {
 		maxP = 1
@@ -1360,16 +1477,17 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 		code = randomRoomCode()
 	}
 	rm := &LobbyRoom{
-		RoomID:       "rm_" + randomHex(6),
-		RoomCode:     code,
-		Mode:         mode,
-		BoardID:      boardID,
-		BossID:       bossID,
-		MinPlayers:   fairplay.MinRoomPlayers, // 1 player can always launch!
-		MaxPlayers:   maxP,
-		HostPlayerID: host.PlayerID,
-		Status:       "waiting",
-		WeeklyAffix:  fairplay.CurrentWeeklyAffix(s.nowFn()),
+		RoomID:          "rm_" + randomHex(6),
+		RoomCode:        code,
+		Mode:            mode,
+		BoardID:         boardID,
+		BossID:          bossID,
+		MinPlayers:      fairplay.MinRoomPlayers, // 1 player can always launch!
+		MaxPlayers:      maxP,
+		HostPlayerID:    host.PlayerID,
+		HostFormationID: host.ActiveFormationID,
+		Status:          "waiting",
+		WeeklyAffix:     fairplay.CurrentWeeklyAffix(s.nowFn()),
 		Members: []RoomMember{{
 			PlayerID: host.PlayerID,
 			Nickname: host.Nickname,
@@ -1393,11 +1511,13 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Mode    string `json:"mode"`
-		BoardID string `json:"board_id"`
-		BossID  string `json:"boss_id"`
-		HeroID  string `json:"hero_id"`
-		DeckID  string `json:"deck_id"`
+		Mode       string `json:"mode"`
+		BoardID    string `json:"board_id"`
+		BossID     string `json:"boss_id"`
+		HeroID     string `json:"hero_id"`
+		DeckID     string `json:"deck_id"`
+		EnablePrep bool   `json:"enable_prep"`
+		BanSlots   int    `json:"ban_slots"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -1411,6 +1531,13 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rm, err := s.createRoomLocked(p, req.Mode, req.BoardID, req.BossID, req.HeroID, req.DeckID)
+	if err == nil {
+		rm.EnablePrep = req.EnablePrep
+		if req.BanSlots > 0 && req.BanSlots <= 3 {
+			rm.BanSlots = req.BanSlots
+			rm.EnablePrep = true
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, http.StatusForbidden, "room_create_denied", err.Error())
@@ -1537,6 +1664,11 @@ type battleCreatePlayer struct {
 	Nickname    string   `json:"nickname"`
 	HeroID      string   `json:"hero_id"`
 	Faction     string   `json:"faction"`
+	SealID      string   `json:"seal_id"`
+	FormationID string   `json:"formation_id"`
+	CardFrameID string   `json:"card_frame_id"`
+	FinisherID  string   `json:"finisher_id"`
+	TablePetID  string   `json:"table_pet_id"`
 	DeckCardIDs []string `json:"deck_card_ids"`
 	BattleToken string   `json:"battle_token"`
 }
@@ -1547,6 +1679,9 @@ type battleCreateReq struct {
 	Mode              string               `json:"mode"`
 	BoardID           string               `json:"board_id"`
 	BossID            string               `json:"boss_id"`
+	HostFormationID   string               `json:"host_formation_id"`
+	EnablePrep        bool                 `json:"enable_prep"`
+	BanSlots          int                  `json:"ban_slots"`
 	WeeklyAffixID     string               `json:"weekly_affix_id"`
 	WeeklyAffixName   string               `json:"weekly_affix_name"`
 	SharedBoardTheme  string               `json:"shared_board_theme"`
@@ -1571,7 +1706,15 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 		p := s.players[m.PlayerID]
 		faction := "f01"
 		deckIDs := fairplay.StarterDecks["f01"]
+		sealID := fairplay.FreeDaoSeals[0].ID
+		formID := fairplay.FreeFormations[0].ID
+		cardFrame, finisher, tablePet := "", "", ""
 		if p != nil {
+			sealID = p.ActiveSealID
+			formID = p.ActiveFormationID
+			cardFrame = p.Equipped.CardFrame
+			finisher = p.Equipped.Finisher
+			tablePet = p.Equipped.TablePet
 			for _, dk := range p.Decks {
 				if dk.DeckID == m.DeckID {
 					faction = dk.Faction
@@ -1579,30 +1722,48 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 					break
 				}
 			}
-			// Clear one-match trial board theme once consumed into battle
+			// Clear one-match trial cosmetics once consumed into battle
 			if p.TrialBoardThemeOnce != "" {
 				if p.Equipped.BoardTheme == p.TrialBoardThemeOnce && !p.OwnedItems[p.TrialBoardThemeOnce] {
 					p.Equipped.BoardTheme = ""
 				}
 				p.TrialBoardThemeOnce = ""
 			}
+			if p.TrialFinisherOnce != "" {
+				if p.Equipped.Finisher == p.TrialFinisherOnce && !p.OwnedItems[p.TrialFinisherOnce] {
+					p.Equipped.Finisher = ""
+				}
+				p.TrialFinisherOnce = ""
+			}
+		}
+		// Fair rotation modes always use balanced free starter decks (zero collection barrier!)
+		if rm.Mode == "stance_shift" || rm.Mode == "escort_rescue" {
+			deckIDs = fairplay.StarterDecks[faction]
 		}
 		playersPayload = append(playersPayload, battleCreatePlayer{
 			PlayerID:    m.PlayerID,
 			Nickname:    m.Nickname,
 			HeroID:      m.HeroID,
 			Faction:     faction,
+			SealID:      sealID,
+			FormationID: formID,
+			CardFrameID: cardFrame,
+			FinisherID:  finisher,
+			TablePetID:  tablePet,
 			DeckCardIDs: deckIDs,
 			BattleToken: m.BattleToken,
 		})
 	}
-	fillAI := rm.Mode == "tutorial" || (rm.Mode == "duel_pvp" && len(rm.Members) == 1)
+	fillAI := rm.Mode == "tutorial" || ((rm.Mode == "duel_pvp" || rm.Mode == "stance_shift") && len(rm.Members) == 1)
 	bReq := battleCreateReq{
 		RoomID:            rm.RoomID,
 		RoomCode:          rm.RoomCode,
 		Mode:              rm.Mode,
 		BoardID:           rm.BoardID,
 		BossID:            rm.BossID,
+		HostFormationID:   rm.HostFormationID,
+		EnablePrep:        rm.EnablePrep,
+		BanSlots:          rm.BanSlots,
 		WeeklyAffixID:     rm.WeeklyAffix.ID,
 		WeeklyAffixName:   rm.WeeklyAffix.Name,
 		SharedBoardTheme:  rm.PartyResonance.SharedBoardTheme,
@@ -1775,6 +1936,25 @@ func (s *Service) handleMatchEnqueue(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeErr(w, http.StatusBadRequest, "squad_exceeds_target", "squad size exceeds target_players")
 		return
+	}
+	// Xuanming PvP matchmaking guardrails: reject 4-stacks in 5-player PvP pools & enforce 500-Elo spread cap
+	if mode == "arena_table" && target == 5 && len(members) == 4 {
+		s.mu.Unlock()
+		writeErr(w, http.StatusBadRequest, "pvp_4stack_disallowed_in_5p", "5-player competitive table does not accept 4-player pre-made stacks (play 4p or add a 5th)")
+		return
+	}
+	if (mode == "duel_pvp" || mode == "arena_table") && len(members) >= 2 {
+		minR, maxR := s.players[members[0]].Rating, s.players[members[0]].Rating
+		for _, pid := range members[1:] {
+			r := s.players[pid].Rating
+			if r < minR { minR = r }
+			if r > maxR { maxR = r }
+		}
+		if maxR-minR > fairplay.PartyRatingGapMax {
+			s.mu.Unlock()
+			writeErr(w, http.StatusBadRequest, "party_rating_gap_too_large", "squad rating spread exceeds 500 Elo cap")
+			return
+		}
 	}
 	ticket := &MatchTicket{
 		TicketID:      "mt_" + randomHex(6),
@@ -2026,11 +2206,8 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 		p.Jade += jadeGain
 		p.Dust += 25
 
-		// Add XP to active never-expiring travel pass volume
-		volID := p.ActivePassVolumeID
-		if volID == "" {
-			volID = fairplay.PassVolumes[0].ID
-		}
+		// Add XP to active never-expiring travel pass volume; auto-rollover if maxed!
+		volID := s.resolveAutoRolloverPassVolumeLocked(p)
 		pp := p.PassProgressMap[volID]
 		if pp == nil {
 			pp = &PassProgress{VolumeID: volID, ClaimedTiers: []int{}, Expires: false}
