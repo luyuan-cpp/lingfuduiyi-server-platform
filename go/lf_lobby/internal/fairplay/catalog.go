@@ -219,6 +219,9 @@ func Validate() error {
 	if err := ValidateXuanmingAdditions(); err != nil {
 		return err
 	}
+	if err := ValidateMetaAdditions(); err != nil {
+		return err
+	}
 	return nil
 }
 

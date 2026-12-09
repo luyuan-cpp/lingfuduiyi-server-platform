@@ -112,6 +112,10 @@ type PlayerAccount struct {
 	OverflowRecallPts   int                     `json:"overflow_recall_pts"`
 	MatchesPlayed       int                     `json:"matches_played"`
 	MatchesWon          int                     `json:"matches_won"`
+	FreePacks           int                     `json:"free_packs"`
+	PacksOpened         int                     `json:"packs_opened"`
+	TutorialClearedMask int                     `json:"tutorial_cleared_mask"`
+	Tower               *TowerProgress          `json:"tower,omitempty"`
 }
 
 func (p *PlayerAccount) ensureMaps() {
@@ -176,6 +180,10 @@ type LobbyRoom struct {
 	EnablePrep      bool                 `json:"enable_prep"`
 	BanSlots        int                  `json:"ban_slots"` // 0..3
 	HostFormationID string               `json:"host_formation_id"`
+	TowerFloor      int                  `json:"tower_floor"`
+	TowerRunID      int                  `json:"tower_run_id"`
+	TowerWeekBucket int                  `json:"tower_week_bucket"`
+	TowerSigilIDs   []string             `json:"tower_sigil_ids"`
 	WeeklyAffix     fairplay.WeeklyAffix `json:"weekly_affix"`
 	Members         []RoomMember         `json:"members"`
 	PartyResonance  PartyVisualResonance `json:"party_resonance"`
@@ -232,6 +240,11 @@ type Service struct {
 	matchTicketsByID  map[string]*MatchTicket
 	processedReceipts map[string]string
 	settledRooms      map[string]*SettleResponse
+	mails             map[string][]*MailMessage
+	friends           map[string][]string
+	friendRequests    map[string][]*FriendRequest
+	chatMessages      map[string][]*ChatMessage
+	towerLeaderboard  map[int][]TowerLeaderboardEntry
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -254,6 +267,11 @@ func NewService(cfg Config) (*Service, error) {
 		matchTicketsByID:  map[string]*MatchTicket{},
 		processedReceipts: map[string]string{},
 		settledRooms:      map[string]*SettleResponse{},
+		mails:             map[string][]*MailMessage{},
+		friends:           map[string][]string{},
+		friendRequests:    map[string][]*FriendRequest{},
+		chatMessages:      map[string][]*ChatMessage{},
+		towerLeaderboard:  map[int][]TowerLeaderboardEntry{},
 	}
 	if err := s.loadSnapshot(); err != nil {
 		return nil, err
@@ -295,6 +313,23 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/loadouts/save", s.handleSaveLoadout)
 	mux.HandleFunc("/api/v1/trials/start", s.handleStartTrial)
 	mux.HandleFunc("/api/v1/social/celebrate", s.handleSocialCelebrate)
+	mux.HandleFunc("/api/v1/tower/state", s.handleTowerState)
+	mux.HandleFunc("/api/v1/tower/start", s.handleTowerStart)
+	mux.HandleFunc("/api/v1/tower/launch_floor", s.handleTowerLaunchFloor)
+	mux.HandleFunc("/api/v1/tower/pick_sigil", s.handleTowerPickSigil)
+	mux.HandleFunc("/api/v1/tower/leaderboard", s.handleTowerLeaderboard)
+	mux.HandleFunc("/api/v1/friends/request", s.handleFriendRequest)
+	mux.HandleFunc("/api/v1/friends/respond", s.handleFriendRespond)
+	mux.HandleFunc("/api/v1/friends/list", s.handleFriendsList)
+	mux.HandleFunc("/api/v1/friends/invite_duel", s.handleFriendInviteDuel)
+	mux.HandleFunc("/api/v1/chat/send", s.handleChatSend)
+	mux.HandleFunc("/api/v1/chat/history", s.handleChatHistory)
+	mux.HandleFunc("/api/v1/mail/list", s.handleMailList)
+	mux.HandleFunc("/api/v1/mail/claim", s.handleMailClaim)
+	mux.HandleFunc("/api/v1/packs/open", s.handlePackOpen)
+	mux.HandleFunc("/api/v1/tutorial/progress", s.handleTutorialProgress)
+	mux.HandleFunc("/api/v1/tutorial/complete", s.handleTutorialComplete)
+	mux.HandleFunc("/api/v1/rank/leaderboard", s.handleRankLeaderboard)
 	return withCORS(mux)
 }
 
@@ -444,6 +479,8 @@ func (s *Service) newPlayerLocked(playerID, nickname, channel string, now time.T
 	}
 	s.players[p.PlayerID] = p
 	s.tokenToPlayer[p.Token] = p.PlayerID
+	s.syncTowerLocked(p, now)
+	s.seedWelcomeMailsLocked(p, now)
 	return p
 }
 
@@ -519,6 +556,10 @@ func (s *Service) buildProfileViewLocked(p *PlayerAccount, now time.Time) map[st
 		"current_season":        fairplay.CurrentSeasonBadge(now),
 		"matches_played":        p.MatchesPlayed,
 		"matches_won":           p.MatchesWon,
+		"free_packs":            p.FreePacks,
+		"tutorial_cleared_mask": p.TutorialClearedMask,
+		"unclaimed_mail_count":  s.unclaimedMailCountLocked(p.PlayerID),
+		"tower":                 *s.syncTowerLocked(p, now),
 		"combat_bonus":          0,
 	}
 }
@@ -542,10 +583,12 @@ func (s *Service) handleFairPlayAudit(w http.ResponseWriter, _ *http.Request) {
 		"weekly_affix":      fairplay.CurrentWeeklyAffix(now),
 		"current_season":    fairplay.CurrentSeasonBadge(now),
 		"season_badges":     fairplay.SeasonBadges,
-		"supported_modes":   []string{"coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue"},
+		"supported_modes":   []string{"coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue", "wuxing_tower"},
 		"dao_seals":         fairplay.FreeDaoSeals,
 		"formations":        fairplay.FreeFormations,
 		"rotation_modes":    fairplay.FairRotationModes,
+		"tower_sigils":      fairplay.TowerSigils,
+		"tutorial_stages":   fairplay.TutorialStages,
 		"min_room_players":  fairplay.MinRoomPlayers,
 		"max_room_players":  fairplay.MaxRoomPlayers,
 	})
@@ -1430,17 +1473,19 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 		mode = "coop_raid"
 	}
 	switch mode {
-	case "coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue":
+	case "coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue", "wuxing_tower":
 	default:
 		return nil, fmt.Errorf("unsupported mode: %s", mode)
 	}
 	if boardID == "" {
 		boardID = "board-01"
 	}
-	// Check DLC board entitlement (host ownership unlocks for entire 1-5 squad!)
-	for _, bd := range fairplay.AllBoards {
-		if bd.ID == boardID && bd.DLCID != "" && !host.OwnedItems[bd.DLCID] {
-			return nil, fmt.Errorf("board %s requires host DLC %s", boardID, bd.DLCID)
+	// Check DLC board entitlement (host ownership unlocks for entire 1-5 squad; tower & tutorial stay 100% free!)
+	if mode != "wuxing_tower" && mode != "tutorial" {
+		for _, bd := range fairplay.AllBoards {
+			if bd.ID == boardID && bd.DLCID != "" && !host.OwnedItems[bd.DLCID] {
+				return nil, fmt.Errorf("board %s requires host DLC %s", boardID, bd.DLCID)
+			}
 		}
 	}
 	if bossID == "" {
@@ -1682,6 +1727,10 @@ type battleCreateReq struct {
 	HostFormationID   string               `json:"host_formation_id"`
 	EnablePrep        bool                 `json:"enable_prep"`
 	BanSlots          int                  `json:"ban_slots"`
+	TowerFloor        int                  `json:"tower_floor"`
+	TowerRunID        int                  `json:"tower_run_id"`
+	TowerWeekBucket   int                  `json:"tower_week_bucket"`
+	TowerSigilIDs     []string             `json:"tower_sigil_ids"`
 	WeeklyAffixID     string               `json:"weekly_affix_id"`
 	WeeklyAffixName   string               `json:"weekly_affix_name"`
 	SharedBoardTheme  string               `json:"shared_board_theme"`
@@ -1764,6 +1813,10 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 		HostFormationID:   rm.HostFormationID,
 		EnablePrep:        rm.EnablePrep,
 		BanSlots:          rm.BanSlots,
+		TowerFloor:        rm.TowerFloor,
+		TowerRunID:        rm.TowerRunID,
+		TowerWeekBucket:   rm.TowerWeekBucket,
+		TowerSigilIDs:     rm.TowerSigilIDs,
 		WeeklyAffixID:     rm.WeeklyAffix.ID,
 		WeeklyAffixName:   rm.WeeklyAffix.Name,
 		SharedBoardTheme:  rm.PartyResonance.SharedBoardTheme,
@@ -2138,10 +2191,14 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RoomID      string `json:"room_id"`
-		Mode        string `json:"mode"`
-		PlayerCount int    `json:"player_count"`
-		Players     []struct {
+		RoomID          string `json:"room_id"`
+		Mode            string `json:"mode"`
+		PlayerCount     int    `json:"player_count"`
+		Turns           int    `json:"turns"`
+		TowerFloor      int    `json:"tower_floor"`
+		TowerRunID      int    `json:"tower_run_id"`
+		TowerWeekBucket int    `json:"tower_week_bucket"`
+		Players         []struct {
 			PlayerID      string `json:"player_id"`
 			Won           bool   `json:"won"`
 			DamageDealt   int    `json:"damage_dealt"`
@@ -2180,6 +2237,24 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 		p.MatchesPlayed++
 		if pr.Won {
 			p.MatchesWon++
+			if p.MatchesWon%2 == 0 {
+				p.FreePacks++
+			}
+		}
+		// Ranked Elo updates ONLY on duel_pvp and arena_table (unranked rotation/tower/coop stay stress-free)
+		if req.Mode == "duel_pvp" || req.Mode == "arena_table" {
+			if pr.Won {
+				p.Rating += 24
+			} else {
+				p.Rating -= 16
+				if p.Rating < 800 {
+					p.Rating = 800
+				}
+			}
+		}
+		// Weekly 10-floor 《五行幻境》 Tower authoritative progression (verified against week/run/floor triple!)
+		if req.Mode == "wuxing_tower" && pr.Won && req.TowerFloor >= 1 && req.TowerFloor <= fairplay.TowerMaxFloors {
+			s.applyTowerFloorClearLocked(p, req.TowerWeekBucket, req.TowerRunID, req.TowerFloor, req.Turns, now)
 		}
 		jadeGain := 35
 		passXP := 80

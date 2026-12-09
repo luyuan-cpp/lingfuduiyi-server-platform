@@ -8,11 +8,16 @@ import (
 )
 
 type persistedState struct {
-	Schema           string                     `json:"schema"`
-	SavedAt          time.Time                  `json:"saved_at"`
-	Players          map[string]*PlayerAccount  `json:"players"`
-	ProcessedReceipt map[string]string          `json:"processed_receipts"`
-	SettledRooms     map[string]*SettleResponse `json:"settled_rooms"`
+	Schema           string                           `json:"schema"`
+	SavedAt          time.Time                        `json:"saved_at"`
+	Players          map[string]*PlayerAccount        `json:"players"`
+	ProcessedReceipt map[string]string                `json:"processed_receipts"`
+	SettledRooms     map[string]*SettleResponse       `json:"settled_rooms"`
+	Mails            map[string][]*MailMessage        `json:"mails"`
+	Friends          map[string][]string              `json:"friends"`
+	FriendRequests   map[string][]*FriendRequest      `json:"friend_requests"`
+	ChatMessages     map[string][]*ChatMessage        `json:"chat_messages"`
+	TowerLeaderboard map[int][]TowerLeaderboardEntry  `json:"tower_leaderboard"`
 }
 
 // SaveSnapshot atomically writes lobby state via temp file + fsync + rename.
@@ -22,11 +27,16 @@ func (s *Service) SaveSnapshot() error {
 	}
 	s.mu.RLock()
 	snap := persistedState{
-		Schema:           "lingfuduiyi.lobby.state.v1",
+		Schema:           "lingfuduiyi.lobby.state.v2",
 		SavedAt:          time.Now().UTC(),
 		Players:          s.players,
 		ProcessedReceipt: s.processedReceipts,
 		SettledRooms:     s.settledRooms,
+		Mails:            s.mails,
+		Friends:          s.friends,
+		FriendRequests:   s.friendRequests,
+		ChatMessages:     s.chatMessages,
+		TowerLeaderboard: s.towerLeaderboard,
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	s.mu.RUnlock()
@@ -90,6 +100,21 @@ func (s *Service) loadSnapshot() error {
 	}
 	if snap.SettledRooms != nil {
 		s.settledRooms = snap.SettledRooms
+	}
+	if snap.Mails != nil {
+		s.mails = snap.Mails
+	}
+	if snap.Friends != nil {
+		s.friends = snap.Friends
+	}
+	if snap.FriendRequests != nil {
+		s.friendRequests = snap.FriendRequests
+	}
+	if snap.ChatMessages != nil {
+		s.chatMessages = snap.ChatMessages
+	}
+	if snap.TowerLeaderboard != nil {
+		s.towerLeaderboard = snap.TowerLeaderboard
 	}
 	return nil
 }
