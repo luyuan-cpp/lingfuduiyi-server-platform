@@ -12,6 +12,7 @@ import (
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-platform/go/lf_lobby/internal/fairplay"
 	"github.com/luyuan-cpp/lingfuduiyi-server-platform/go/lf_lobby/internal/lobby"
+	"github.com/luyuan-cpp/lingfuduiyi-server-platform/go/lf_lobby/internal/payment"
 )
 
 func envOr(k, def string) string {
@@ -33,10 +34,24 @@ func main() {
 	}
 
 	cfg := lobby.Config{
+		Env:               env,
 		BattleInternalURL: envOr("LF_BATTLE_INTERNAL_URL", "http://127.0.0.1:19400"),
 		BattlePublicWSURL: envOr("LF_BATTLE_PUBLIC_WS_URL", "ws://127.0.0.1:19400"),
 		SharedSecret:      secret,
 		StateFile:         envOr("LF_STATE_FILE", ""),
+		PaymentConfig: payment.Config{
+			Env:               env,
+			AllowSandbox:      strings.EqualFold(envOr("LF_PAYMENT_ALLOW_SANDBOX", "false"), "true"),
+			PartnerHMACSecret: envOr("LF_PAYMENT_SIGNING_SECRET", ""),
+			WeChatPayAppKey:   envOr("LF_WECHAT_PAY_APPKEY", ""),
+			DouyinPaySalt:     envOr("LF_DOUYIN_PAY_SALT", ""),
+			SteamWebAPIKey:    envOr("LF_STEAM_WEB_API_KEY", ""),
+			SteamAppID:        envOr("LF_STEAM_APP_ID", ""),
+			AppleBundleID:     envOr("LF_APPLE_BUNDLE_ID", ""),
+			AppleAPIToken:     envOr("LF_APPLE_API_TOKEN", ""),
+			GooglePackageName: envOr("LF_GOOGLE_PACKAGE_NAME", ""),
+			GoogleOAuthToken:  envOr("LF_GOOGLE_OAUTH_TOKEN", ""),
+		},
 	}
 
 	svc, err := lobby.NewService(cfg)

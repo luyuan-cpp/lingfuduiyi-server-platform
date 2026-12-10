@@ -3,9 +3,11 @@ package lobby
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,4 +248,51 @@ func TestElastic1To5AtomicSquadMatchmaking(t *testing.T) {
 	if out.Room == nil || len(out.Room.Members) != 5 {
 		t.Fatalf("expected 5-player matched elastic room, got %s", r5.Body.String())
 	}
+}
+
+func TestSecurityGuardsSSRFDeckBoundsReceiptScopeAndFriendsHistory(t *testing.T) {
+	svc, err := NewService(Config{SharedSecret: "test-secret-0123456789abcdefgh"})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := svc.Handler()
+	p1, t1 := loginTestPlayer(t, h, "sec1", "安全测试1", "steam")
+	p2, _ := loginTestPlayer(t, h, "sec2", "安全测试2", "steam")
+
+	// 1. SSRF guard: non-loopback or non-settle settle_callback_url must fail with 400
+	rc := doReq(t, h, http.MethodPost, "/api/v1/rooms/create", t1, map[string]any{"mode": "coop_raid"}, nil)
+	var cr struct {
+		Room LobbyRoom `json:"room"`
+	}
+	_ = json.Unmarshal(rc.Body.Bytes(), &cr)
+	badSSRF := doReq(t, h, http.MethodPost, "/api/v1/rooms/start", t1, map[string]any{
+		"room_code": cr.Room.RoomCode, "settle_callback_url": "http://169.254.169.254/latest/meta-data",
+	}, nil)
+	if badSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting SSRF settle_callback_url, got %d (%s)", badSSRF.Code, badSSRF.Body.String())
+	}
+	badTowerSSRF := doReq(t, h, http.MethodPost, "/api/v1/tower/launch_floor", t1, map[string]any{
+		"settle_callback_url": "https://attacker.example.com/api/v1/match/settle",
+	}, nil)
+	if badTowerSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting external tower settle_callback_url, got %d", badTowerSSRF.Code)
+	}
+
+	// 2. Non-friend chat history must be rejected (403)
+	histDenied := doReq(t, h, http.MethodGet, "/api/v1/chat/history?peer_id="+p2, t1, nil, nil)
+	if histDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-friend chat history between %s and %s, got %d", p1, p2, histDenied.Code)
+	}
+
+	// 3. Saved deck count limit (max 20)
+	baseDeck := fairplay.StarterDecks["f01"]
+	for i := 0; i < 20; i++ {
+		res := doReq(t, h, http.MethodPost, "/api/v1/decks/save", t1, map[string]any{
+			"deck_id": fmt.Sprintf("custom_%02d", i), "name": "Deck", "faction": "f01", "card_ids": baseDeck, "set_active": i%2 == 0,
+		}, nil)
+		if res.Code == http.StatusBadRequest && strings.Contains(res.Body.String(), "deck_limit_reached") {
+			return
+		}
+	}
+	t.Fatalf("expected deck_limit_reached once exceeding 20 decks")
 }

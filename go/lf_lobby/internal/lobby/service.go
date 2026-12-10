@@ -10,20 +10,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-platform/go/lf_lobby/internal/fairplay"
+	"github.com/luyuan-cpp/lingfuduiyi-server-platform/go/lf_lobby/internal/payment"
 )
 
 type Config struct {
+	Env               string
 	BattleInternalURL string
 	BattlePublicWSURL string
 	SharedSecret      string
 	StateFile         string
+	PaymentConfig     payment.Config
 	NowFunc           func() time.Time
 }
 
@@ -231,6 +236,7 @@ type Service struct {
 	cfg               Config
 	stateFile         string
 	httpClient        *http.Client
+	paymentVerifier   *payment.Verifier
 	nowFn             func() time.Time
 	players           map[string]*PlayerAccount
 	tokenToPlayer     map[string]string
@@ -255,10 +261,15 @@ func NewService(cfg Config) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	payCfg := cfg.PaymentConfig
+	if payCfg.Env == "" {
+		payCfg.Env = cfg.Env
+	}
 	s := &Service{
 		cfg:               cfg,
 		stateFile:         cfg.StateFile,
 		httpClient:        &http.Client{Timeout: 8 * time.Second},
+		paymentVerifier:   payment.NewVerifier(payCfg),
 		nowFn:             nowFn,
 		players:           map[string]*PlayerAccount{},
 		tokenToPlayer:     map[string]string{},
@@ -345,6 +356,58 @@ func withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func decodeJSONBody(r *http.Request, dst any, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = 256 << 10
+	}
+	return json.NewDecoder(io.LimitReader(r.Body, maxBytes)).Decode(dst)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) > max {
+		return string(r[:max])
+	}
+	return string(r)
+}
+
+func validateSettleCallbackURL(raw string, r *http.Request) (string, error) {
+	cb := strings.TrimSpace(raw)
+	if cb == "" {
+		return "http://" + r.Host + "/api/v1/match/settle", nil
+	}
+	u, err := url.Parse(cb)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return "", errors.New("settle_callback_url must be a clean http(s) URL")
+	}
+	if u.Path != "" && u.Path != "/api/v1/match/settle" && !strings.HasSuffix(u.Path, "/api/v1/match/settle") {
+		return "", errors.New("settle_callback_url path must end with /api/v1/match/settle")
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return u.String(), nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return u.String(), nil
+	}
+	reqHost := r.Host
+	if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
+		reqHost = h
+	}
+	if reqHost != "" && strings.EqualFold(host, reqHost) {
+		return u.String(), nil
+	}
+	return "", errors.New("settle_callback_url host not allowed")
+}
+
+func (s *Service) deleteRoomLocked(rm *LobbyRoom) {
+	if rm == nil {
+		return
+	}
+	delete(s.roomsByCode, rm.RoomCode)
+	delete(s.roomsByID, rm.RoomID)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -625,20 +688,20 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Nickname  string `json:"nickname"`
 		Channel   string `json:"channel"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
-	channel := strings.TrimSpace(req.Channel)
+	channel := truncateRunes(req.Channel, 32)
 	if channel == "" {
 		channel = "guest"
 	}
-	accountID := strings.TrimSpace(req.AccountID)
+	accountID := truncateRunes(req.AccountID, 64)
 	if accountID == "" {
 		accountID = "dao_" + randomHex(4)
 	}
 	playerID := channel + ":" + accountID
-	nickname := strings.TrimSpace(req.Nickname)
+	nickname := truncateRunes(req.Nickname, 32)
 	if nickname == "" {
 		nickname = "道友·" + accountID
 	}
@@ -700,9 +763,14 @@ func (s *Service) handleCloudSave(w http.ResponseWriter, r *http.Request) {
 		ExpectedVersion int    `json:"expected_version"`
 		Data            string `json:"data"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 128<<10); err != nil {
 		s.mu.Unlock()
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	if len(req.Data) > 128<<10 {
+		s.mu.Unlock()
+		writeErr(w, http.StatusBadRequest, "payload_too_large", "cloudsave payload exceeds 128 KiB")
 		return
 	}
 	if req.ExpectedVersion != p.CloudSaveVersion {
@@ -734,10 +802,11 @@ func (s *Service) handleSaveDeck(w http.ResponseWriter, r *http.Request) {
 		CardIDs []string `json:"card_ids"`
 		SetActive bool   `json:"set_active"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+	req.Name = truncateRunes(req.Name, 40)
 	if err := fairplay.ValidateDeck(req.Faction, req.CardIDs); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_deck", err.Error())
 		return
@@ -749,7 +818,7 @@ func (s *Service) handleSaveDeck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 		return
 	}
-	deckID := strings.TrimSpace(req.DeckID)
+	deckID := truncateRunes(req.DeckID, 48)
 	if deckID == "" {
 		deckID = "deck_" + randomHex(4)
 	}
@@ -774,14 +843,20 @@ func (s *Service) handleSaveDeck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !replaced {
+		if len(p.Decks) >= 20 {
+			s.mu.Unlock()
+			writeErr(w, http.StatusBadRequest, "deck_limit_reached", "max 20 saved decks allowed")
+			return
+		}
 		p.Decks = append(p.Decks, d)
 	}
 	if req.SetActive {
 		p.ActiveDeckID = deckID
 	}
+	activeDeckID := p.ActiveDeckID
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deck": d, "active_deck_id": p.ActiveDeckID})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deck": d, "active_deck_id": activeDeckID})
 }
 
 func (s *Service) handleCraftCard(w http.ResponseWriter, r *http.Request) {
@@ -792,7 +867,7 @@ func (s *Service) handleCraftCard(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		CardID string `json:"card_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -835,7 +910,7 @@ func (s *Service) handleDisenchantCard(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		CardID string `json:"card_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -929,12 +1004,17 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 		QuotedPriceCents int    `json:"quoted_price_cents"`
 		Currency         string `json:"currency"` // cash, jade
 		ReceiptID        string `json:"receipt_id"`
+		PaymentProvider  string `json:"payment_provider"`
+		ReceiptPayload   string `json:"receipt_payload"`
+		ReceiptSignature string `json:"receipt_signature"`
 		GiftToPlayerID   string `json:"gift_to_player_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+
+	// Phase 1: Validate request & compute authoritative amount without mutating state.
 	s.mu.Lock()
 	buyer, ok := s.authPlayer(r)
 	if !ok {
@@ -942,7 +1022,16 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 		return
 	}
+	providerKey := strings.ToLower(strings.TrimSpace(req.PaymentProvider))
 	if req.ReceiptID != "" {
+		scopedKey := providerKey + "|" + req.ReceiptID
+		if prev, dup := s.processedReceipts[scopedKey]; dup {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "idempotent": true, "receipt_id": req.ReceiptID, "granted": prev, "combat_bonus": 0,
+			})
+			return
+		}
 		if prev, dup := s.processedReceipts[req.ReceiptID]; dup {
 			s.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -961,6 +1050,107 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		recipient = target
+	}
+
+	buyerID := buyer.PlayerID
+	productID := req.ItemID
+	cashAmountCents := 0
+	if req.SeriesID != "" {
+		productID = req.SeriesID
+		quote := computeSeriesQuoteLocked(recipient, req.SeriesID)
+		if len(quote.MissingItemIDs) == 0 {
+			s.mu.Unlock()
+			writeErr(w, http.StatusBadRequest, "series_already_owned", "all items in series already owned")
+			return
+		}
+		if req.QuotedPriceCents > 0 && req.QuotedPriceCents != quote.DiscountedCents {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"ok": false, "error": "quote_mismatch", "expected_cents": quote.DiscountedCents,
+			})
+			return
+		}
+		cashAmountCents = quote.DiscountedCents
+	} else {
+		item, found := fairplay.FindStoreItem(req.ItemID)
+		if !found {
+			s.mu.Unlock()
+			writeErr(w, http.StatusNotFound, "item_not_found", "unknown store item")
+			return
+		}
+		if item.CombatBonus != 0 || item.IsGacha {
+			s.mu.Unlock()
+			writeErr(w, http.StatusForbidden, "fairplay_blocked", "P2W or gacha item prohibited")
+			return
+		}
+		if recipient != buyer && !item.Giftable {
+			s.mu.Unlock()
+			writeErr(w, http.StatusBadRequest, "not_giftable", "item is not giftable")
+			return
+		}
+		if !strings.EqualFold(req.Currency, "jade") {
+			if item.PriceCents <= 0 {
+				s.mu.Unlock()
+				writeErr(w, http.StatusBadRequest, "invalid_price", "item requires jade purchase or valid cash price")
+				return
+			}
+			cashAmountCents = item.PriceCents
+		}
+	}
+	s.mu.Unlock()
+
+	// Phase 2: Server-side channel receipt verification (lock released for outbound API verification).
+	verifiedProvider := "jade"
+	if cashAmountCents > 0 {
+		vres, verr := s.paymentVerifier.Verify(r.Context(), payment.VerifyRequest{
+			Provider:         req.PaymentProvider,
+			ReceiptID:        req.ReceiptID,
+			ReceiptPayload:   req.ReceiptPayload,
+			ReceiptSignature: req.ReceiptSignature,
+			PlayerID:         buyerID,
+			ProductID:        productID,
+			AmountCents:      cashAmountCents,
+		})
+		if verr != nil {
+			writeErr(w, http.StatusForbidden, "payment_verification_failed", verr.Error())
+			return
+		}
+		verifiedProvider = vres.Provider
+	}
+
+	// Phase 3: Re-lock, re-verify idempotency, and commit item grants atomically.
+	s.mu.Lock()
+	buyer = s.players[buyerID]
+	if buyer == nil {
+		s.mu.Unlock()
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
+		return
+	}
+	if req.ReceiptID != "" {
+		scopedKey := verifiedProvider + "|" + req.ReceiptID
+		if prev, dup := s.processedReceipts[scopedKey]; dup {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "idempotent": true, "receipt_id": req.ReceiptID, "granted": prev, "verified_provider": verifiedProvider, "combat_bonus": 0,
+			})
+			return
+		}
+		if prev, dup := s.processedReceipts[req.ReceiptID]; dup {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "idempotent": true, "receipt_id": req.ReceiptID, "granted": prev, "verified_provider": verifiedProvider, "combat_bonus": 0,
+			})
+			return
+		}
+	}
+	recipient = buyer
+	if strings.TrimSpace(req.GiftToPlayerID) != "" {
+		recipient = s.players[strings.TrimSpace(req.GiftToPlayerID)]
+		if recipient == nil {
+			s.mu.Unlock()
+			writeErr(w, http.StatusNotFound, "recipient_not_found", "gift target player not found")
+			return
+		}
 	}
 
 	granted := []string{}
@@ -987,22 +1177,7 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 		}
 		paidCents = quote.DiscountedCents
 	} else {
-		item, found := fairplay.FindStoreItem(req.ItemID)
-		if !found {
-			s.mu.Unlock()
-			writeErr(w, http.StatusNotFound, "item_not_found", "unknown store item")
-			return
-		}
-		if item.CombatBonus != 0 || item.IsGacha {
-			s.mu.Unlock()
-			writeErr(w, http.StatusForbidden, "fairplay_blocked", "P2W or gacha item prohibited")
-			return
-		}
-		if recipient != buyer && !item.Giftable {
-			s.mu.Unlock()
-			writeErr(w, http.StatusBadRequest, "not_giftable", "item is not giftable")
-			return
-		}
+		item, _ := fairplay.FindStoreItem(req.ItemID)
 		if strings.EqualFold(req.Currency, "jade") {
 			if item.PriceJade <= 0 {
 				s.mu.Unlock()
@@ -1053,21 +1228,23 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.ReceiptID != "" {
-		s.processedReceipts[req.ReceiptID] = strings.Join(granted, ",")
+		s.processedReceipts[verifiedProvider+"|"+req.ReceiptID] = strings.Join(granted, ",")
 	}
 	jadeLeft := buyer.Jade
+	recipientID := recipient.PlayerID
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"idempotent":   false,
-		"receipt_id":   req.ReceiptID,
-		"recipient_id": recipient.PlayerID,
-		"granted":      granted,
-		"paid_cents":   paidCents,
-		"paid_jade":    paidJade,
-		"buyer_jade":   jadeLeft,
-		"combat_bonus": 0,
+		"ok":                true,
+		"idempotent":        false,
+		"receipt_id":        req.ReceiptID,
+		"verified_provider": verifiedProvider,
+		"recipient_id":      recipientID,
+		"granted":           granted,
+		"paid_cents":        paidCents,
+		"paid_jade":         paidJade,
+		"buyer_jade":        jadeLeft,
+		"combat_bonus":      0,
 	})
 }
 
@@ -1564,7 +1741,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		EnablePrep bool   `json:"enable_prep"`
 		BanSlots   int    `json:"ban_slots"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -1601,7 +1778,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		HeroID   string `json:"hero_id"`
 		DeckID   string `json:"deck_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -1863,8 +2040,13 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		RoomCode          string `json:"room_code"`
 		SettleCallbackURL string `json:"settle_callback_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	cbURL, cbErr := validateSettleCallbackURL(req.SettleCallbackURL, r)
+	if cbErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_settle_callback_url", cbErr.Error())
 		return
 	}
 	s.mu.RLock()
@@ -1887,10 +2069,6 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 
-	cbURL := strings.TrimSpace(req.SettleCallbackURL)
-	if cbURL == "" {
-		cbURL = "http://" + r.Host + "/api/v1/match/settle"
-	}
 	if err := s.startBattleRoom(rm, cbURL); err != nil {
 		writeErr(w, http.StatusBadGateway, "battle_start_failed", err.Error())
 		return
@@ -2009,6 +2187,16 @@ func (s *Service) handleMatchEnqueue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	cb := ""
+	if req.AutoStart {
+		validated, cbErr := validateSettleCallbackURL(req.SettleCallback, r)
+		if cbErr != nil {
+			s.mu.Unlock()
+			writeErr(w, http.StatusBadRequest, "invalid_settle_callback_url", cbErr.Error())
+			return
+		}
+		cb = validated
+	}
 	ticket := &MatchTicket{
 		TicketID:      "mt_" + randomHex(6),
 		Mode:          mode,
@@ -2026,11 +2214,10 @@ func (s *Service) handleMatchEnqueue(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if matchedRoom != nil && req.AutoStart {
-		cb := strings.TrimSpace(req.SettleCallback)
-		if cb == "" {
-			cb = "http://" + r.Host + "/api/v1/match/settle"
-		}
 		if err := s.startBattleRoom(matchedRoom, cb); err != nil {
+			s.mu.Lock()
+			s.deleteRoomLocked(matchedRoom)
+			s.mu.Unlock()
 			writeErr(w, http.StatusBadGateway, "battle_start_failed", err.Error())
 			return
 		}
@@ -2091,6 +2278,13 @@ func (s *Service) tryMatchElasticLocked(mode string, target int) *LobbyRoom {
 		tk.RoomID = rm.RoomID
 	}
 	s.recomputeRoomResonanceLocked(rm)
+	keptQueue := s.matchQueue[:0]
+	for _, qt := range s.matchQueue {
+		if qt.Status == "queued" {
+			keptQueue = append(keptQueue, qt)
+		}
+	}
+	s.matchQueue = keptQueue
 	return rm
 }
 
@@ -2313,6 +2507,7 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 	}
 	if rm := s.roomsByID[req.RoomID]; rm != nil {
 		rm.Status = "settled"
+		delete(s.roomsByCode, rm.RoomCode)
 	}
 	resp := &SettleResponse{
 		OK:          true,

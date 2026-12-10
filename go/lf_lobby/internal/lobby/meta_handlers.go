@@ -3,8 +3,9 @@ package lobby
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -328,7 +329,15 @@ func (s *Service) handleTowerLaunchFloor(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		SettleCallbackURL string `json:"settle_callback_url"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	cbURL, cbErr := validateSettleCallbackURL(req.SettleCallbackURL, r)
+	if cbErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_settle_callback_url", cbErr.Error())
+		return
+	}
 
 	s.mu.Lock()
 	p, ok := s.authPlayer(r)
@@ -365,11 +374,10 @@ func (s *Service) handleTowerLaunchFloor(w http.ResponseWriter, r *http.Request)
 	rm.TowerSigilIDs = append([]string(nil), tw.ActiveSigilIDs...)
 	s.mu.Unlock()
 
-	cbURL := strings.TrimSpace(req.SettleCallbackURL)
-	if cbURL == "" {
-		cbURL = "http://" + r.Host + "/api/v1/match/settle"
-	}
 	if err := s.startBattleRoom(rm, cbURL); err != nil {
+		s.mu.Lock()
+		s.deleteRoomLocked(rm)
+		s.mu.Unlock()
 		writeErr(w, http.StatusBadGateway, "battle_start_failed", err.Error())
 		return
 	}
@@ -392,7 +400,7 @@ func (s *Service) handleTowerPickSigil(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SigilID string `json:"sigil_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -480,7 +488,7 @@ func (s *Service) handleFriendRequest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TargetPlayerID string `json:"target_player_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -534,7 +542,7 @@ func (s *Service) handleFriendRespond(w http.ResponseWriter, r *http.Request) {
 		RequestID string `json:"request_id"`
 		Accept    bool   `json:"accept"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -613,7 +621,7 @@ func (s *Service) handleChatSend(w http.ResponseWriter, r *http.Request) {
 		ToPlayerID string `json:"to_player_id"`
 		Content    string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -667,6 +675,11 @@ func (s *Service) handleChatHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 		return
 	}
+	if !s.areFriendsLocked(me.PlayerID, peerID) {
+		s.mu.RUnlock()
+		writeErr(w, http.StatusForbidden, "not_friends", "chat history requires mutual friendship")
+		return
+	}
 	pk := pairKey(me.PlayerID, peerID)
 	msgs := make([]ChatMessage, 0, len(s.chatMessages[pk]))
 	for _, m := range s.chatMessages[pk] {
@@ -686,7 +699,7 @@ func (s *Service) handleFriendInviteDuel(w http.ResponseWriter, r *http.Request)
 		Mode       string `json:"mode"`
 		BoardID    string `json:"board_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -723,9 +736,13 @@ func (s *Service) handleFriendInviteDuel(w http.ResponseWriter, r *http.Request)
 		RoomCode:  rm.RoomCode,
 		CreatedAt: ts,
 	}
-	s.mails[toID] = append(s.mails[toID], inviteMail)
+	mailList := append(s.mails[toID], inviteMail)
+	if len(mailList) > 100 {
+		mailList = mailList[len(mailList)-100:]
+	}
+	s.mails[toID] = mailList
 	pk := pairKey(me.PlayerID, toID)
-	s.chatMessages[pk] = append(s.chatMessages[pk], &ChatMessage{
+	chatList := append(s.chatMessages[pk], &ChatMessage{
 		MessageID:    "msg_inv_" + randomHex(4),
 		FromPlayerID: me.PlayerID,
 		FromNickname: me.Nickname,
@@ -734,6 +751,10 @@ func (s *Service) handleFriendInviteDuel(w http.ResponseWriter, r *http.Request)
 		RoomCode:     rm.RoomCode,
 		SentAt:       ts,
 	})
+	if len(chatList) > 50 {
+		chatList = chatList[len(chatList)-50:]
+	}
+	s.chatMessages[pk] = chatList
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "room": rm, "invite_mail_id": inviteMail.MailID})
@@ -766,7 +787,7 @@ func (s *Service) handleMailClaim(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MailID string `json:"mail_id"` // specific mail_id or "all"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -824,7 +845,7 @@ func (s *Service) handlePackOpen(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PackStyle string `json:"pack_style"` // pack-01..pack-04
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSONBody(r, &req, 16<<10)
 	style := strings.TrimSpace(req.PackStyle)
 	if style == "" {
 		style = "pack-01"
@@ -956,7 +977,7 @@ func (s *Service) handleTutorialComplete(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Stage int `json:"stage"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}

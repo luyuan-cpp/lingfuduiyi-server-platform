@@ -1,7 +1,6 @@
 package lobby
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -120,7 +119,7 @@ func (s *Service) handleSaveLoadout(w http.ResponseWriter, r *http.Request) {
 		FormationID string `json:"formation_id"`
 		Activate    bool   `json:"activate"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -174,10 +173,11 @@ func (s *Service) handleSaveLoadout(w http.ResponseWriter, r *http.Request) {
 		p.ActiveSealID = req.SealID
 		p.ActiveFormationID = req.FormationID
 	}
+	activeSlot := p.ActiveLoadoutSlot
 	saved := p.Loadouts[req.Slot-1]
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "loadout": saved, "active_loadout_slot": p.ActiveLoadoutSlot})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "loadout": saved, "active_loadout_slot": activeSlot})
 }
 
 // handleStartTrial enables Light Card weekly free 1-match cosmetic try-on (0 P2W, high conversion seeding).
@@ -189,7 +189,7 @@ func (s *Service) handleStartTrial(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ItemID string `json:"item_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
@@ -238,7 +238,7 @@ func (s *Service) handleSocialCelebrate(w http.ResponseWriter, r *http.Request) 
 		RoomCode      string `json:"room_code"`
 		CelebrationID string `json:"celebration_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req, 32<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
