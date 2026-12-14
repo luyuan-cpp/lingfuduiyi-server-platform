@@ -23,13 +23,17 @@ import (
 )
 
 type Config struct {
-	Env               string
-	BattleInternalURL string
-	BattlePublicWSURL string
-	SharedSecret      string
-	StateFile         string
-	PaymentConfig     payment.Config
-	NowFunc           func() time.Time
+	Env                string
+	BattleInternalURL  string
+	BattlePublicWSURL  string
+	SharedSecret       string
+	StateFile          string
+	PaymentConfig      payment.Config
+	AuthConfig         AuthConfig
+	ChinaNoISBNHideIAP bool
+	RateLimitRPS       float64
+	RateLimitBurst     float64
+	NowFunc            func() time.Time
 }
 
 type OwnedCard struct {
@@ -96,6 +100,9 @@ type PlayerAccount struct {
 	TrialBoardThemeOnce string                  `json:"trial_board_theme_once"`
 	TrialFinisherOnce   string                  `json:"trial_finisher_once"`
 	OwnedItems          map[string]bool         `json:"owned_items"`
+	RevokedItems        map[string]bool         `json:"revoked_items,omitempty"`
+	CustomPVEDayBucket  int                     `json:"custom_pve_day_bucket,omitempty"`
+	CustomPVERewardRuns int                     `json:"custom_pve_reward_runs,omitempty"`
 	CardCollection      map[string]int          `json:"card_collection"`
 	Decks               []PlayerDeck            `json:"decks"`
 	ActiveDeckID        string                  `json:"active_deck_id"`
@@ -126,6 +133,9 @@ type PlayerAccount struct {
 func (p *PlayerAccount) ensureMaps() {
 	if p.OwnedItems == nil {
 		p.OwnedItems = map[string]bool{}
+	}
+	if p.RevokedItems == nil {
+		p.RevokedItems = map[string]bool{}
 	}
 	if p.CardCollection == nil {
 		p.CardCollection = map[string]int{}
@@ -190,6 +200,7 @@ type LobbyRoom struct {
 	TowerWeekBucket int                  `json:"tower_week_bucket"`
 	TowerSigilIDs   []string             `json:"tower_sigil_ids"`
 	WeeklyAffix     fairplay.WeeklyAffix `json:"weekly_affix"`
+	CustomPVE       *CustomPVETemplate   `json:"custom_pve,omitempty"`
 	Members         []RoomMember         `json:"members"`
 	PartyResonance  PartyVisualResonance `json:"party_resonance"`
 	SharedDLCBoards []string             `json:"shared_dlc_boards"`
@@ -245,12 +256,16 @@ type Service struct {
 	matchQueue        []*MatchTicket
 	matchTicketsByID  map[string]*MatchTicket
 	processedReceipts map[string]string
+	receiptGrants     map[string]*ReceiptGrantRecord
+	pveTemplates      map[string]*CustomPVETemplate
 	settledRooms      map[string]*SettleResponse
 	mails             map[string][]*MailMessage
 	friends           map[string][]string
 	friendRequests    map[string][]*FriendRequest
 	chatMessages      map[string][]*ChatMessage
 	towerLeaderboard  map[int][]TowerLeaderboardEntry
+	rateMu            sync.Mutex
+	rateBuckets       map[string]*rateBucket
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -277,12 +292,15 @@ func NewService(cfg Config) (*Service, error) {
 		roomsByID:         map[string]*LobbyRoom{},
 		matchTicketsByID:  map[string]*MatchTicket{},
 		processedReceipts: map[string]string{},
+		receiptGrants:     map[string]*ReceiptGrantRecord{},
+		pveTemplates:      map[string]*CustomPVETemplate{},
 		settledRooms:      map[string]*SettleResponse{},
 		mails:             map[string][]*MailMessage{},
 		friends:           map[string][]string{},
 		friendRequests:    map[string][]*FriendRequest{},
 		chatMessages:      map[string][]*ChatMessage{},
 		towerLeaderboard:  map[int][]TowerLeaderboardEntry{},
+		rateBuckets:       map[string]*rateBucket{},
 	}
 	if err := s.loadSnapshot(); err != nil {
 		return nil, err
@@ -303,6 +321,8 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/cards/disenchant", s.handleDisenchantCard)
 	mux.HandleFunc("/api/v1/store/catalog", s.handleStoreCatalog)
 	mux.HandleFunc("/api/v1/store/purchase", s.handleStorePurchase)
+	mux.HandleFunc("/api/v1/store/refund_revoke", s.handleStoreRefundRevoke)
+	mux.HandleFunc("/api/v1/pve/templates", s.handlePVETemplates)
 	mux.HandleFunc("/api/v1/cosmetics/equip", s.handleEquipCosmetic)
 	mux.HandleFunc("/api/v1/ads/reward", s.handleAdReward)
 	mux.HandleFunc("/api/v1/pass/volumes", s.handlePassVolumes)
@@ -341,7 +361,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/tutorial/progress", s.handleTutorialProgress)
 	mux.HandleFunc("/api/v1/tutorial/complete", s.handleTutorialComplete)
 	mux.HandleFunc("/api/v1/rank/leaderboard", s.handleRankLeaderboard)
-	return withCORS(mux)
+	return withCORS(s.withRateLimit(mux))
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -684,9 +704,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID string `json:"account_id"`
-		Nickname  string `json:"nickname"`
-		Channel   string `json:"channel"`
+		AccountID   string `json:"account_id"`
+		Nickname    string `json:"nickname"`
+		Channel     string `json:"channel"`
+		ChannelCode string `json:"channel_code"`
 	}
 	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -697,6 +718,12 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		channel = "guest"
 	}
 	accountID := truncateRunes(req.AccountID, 64)
+	verifiedAccount, authErr := s.verifyChannelAuth(r.Context(), channel, accountID, req.ChannelCode)
+	if authErr != nil {
+		writeErr(w, http.StatusUnauthorized, "channel_auth_failed", authErr.Error())
+		return
+	}
+	accountID = truncateRunes(verifiedAccount, 64)
 	if accountID == "" {
 		accountID = "dao_" + randomHex(4)
 	}
@@ -982,14 +1009,36 @@ func (s *Service) handleStoreCatalog(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	p, _ := s.authPlayer(r)
 	quote := computeSeriesQuoteLocked(p, "spring_wealth_series")
+	reqChannel := strings.TrimSpace(r.Header.Get("X-Platform-Channel"))
+	if reqChannel == "" && p != nil {
+		reqChannel = p.Channel
+	}
 	s.mu.RUnlock()
+
+	hideNoISBN := s.isNoISBNHiddenForChannel(reqChannel)
+	items := fairplay.StoreCatalog
+	ads := fairplay.RewardedAdPlacements
+	bundles := []seriesQuote{quote}
+	if hideNoISBN {
+		filtered := make([]fairplay.StoreItem, 0, len(items))
+		for _, it := range items {
+			if it.PriceCents == 0 && it.PriceJade > 0 {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
+		ads = []fairplay.RewardedAdPlacement{}
+		bundles = []seriesQuote{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"items":                fairplay.StoreCatalog,
-		"rewarded_ads":         fairplay.RewardedAdPlacements,
-		"series_bundles":       []seriesQuote{quote},
+		"ok":                    true,
+		"items":                 items,
+		"rewarded_ads":          ads,
+		"series_bundles":        bundles,
+		"iap_hidden_no_isbn":    hideNoISBN,
+		"rewarded_ads_enabled":  !hideNoISBN,
 		"combat_bonus_all_zero": true,
-		"gacha_enabled":        false,
+		"gacha_enabled":         false,
 	})
 }
 
@@ -1020,6 +1069,11 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.mu.Unlock()
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
+		return
+	}
+	if s.isNoISBNHiddenForChannel(buyer.Channel) && (!strings.EqualFold(req.Currency, "jade") || strings.TrimSpace(req.GiftToPlayerID) != "") {
+		s.mu.Unlock()
+		writeErr(w, http.StatusForbidden, "iap_disabled_no_isbn", "cash purchase and gifting are physically disabled on domestic no-ISBN minigame channels")
 		return
 	}
 	providerKey := strings.ToLower(strings.TrimSpace(req.PaymentProvider))
@@ -1228,7 +1282,15 @@ func (s *Service) handleStorePurchase(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.ReceiptID != "" {
-		s.processedReceipts[verifiedProvider+"|"+req.ReceiptID] = strings.Join(granted, ",")
+		scopedKey := verifiedProvider + "|" + req.ReceiptID
+		s.processedReceipts[scopedKey] = strings.Join(granted, ",")
+		s.receiptGrants[scopedKey] = &ReceiptGrantRecord{
+			ReceiptID:   req.ReceiptID,
+			Provider:    verifiedProvider,
+			BuyerID:     buyer.PlayerID,
+			RecipientID: recipient.PlayerID,
+			Items:       append([]string(nil), granted...),
+		}
 	}
 	jadeLeft := buyer.Jade
 	recipientID := recipient.PlayerID
@@ -1733,13 +1795,14 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Mode       string `json:"mode"`
-		BoardID    string `json:"board_id"`
-		BossID     string `json:"boss_id"`
-		HeroID     string `json:"hero_id"`
-		DeckID     string `json:"deck_id"`
-		EnablePrep bool   `json:"enable_prep"`
-		BanSlots   int    `json:"ban_slots"`
+		Mode            string `json:"mode"`
+		BoardID         string `json:"board_id"`
+		BossID          string `json:"boss_id"`
+		HeroID          string `json:"hero_id"`
+		DeckID          string `json:"deck_id"`
+		EnablePrep      bool   `json:"enable_prep"`
+		BanSlots        int    `json:"ban_slots"`
+		PVETemplateCode string `json:"pve_template_code"`
 	}
 	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", err.Error())
@@ -1752,9 +1815,28 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 		return
 	}
+	var customTpl *CustomPVETemplate
+	if code := strings.ToUpper(strings.TrimSpace(req.PVETemplateCode)); code != "" {
+		tpl, exists := s.pveTemplates[code]
+		if !exists {
+			s.mu.Unlock()
+			writeErr(w, http.StatusNotFound, "template_not_found", "custom pve share code not found")
+			return
+		}
+		tpl.PlaysCount++
+		cp := *tpl
+		customTpl = &cp
+		if req.Mode == "" {
+			req.Mode = "coop_raid"
+		}
+		if req.BossID == "" {
+			req.BossID = cp.BossID
+		}
+	}
 	rm, err := s.createRoomLocked(p, req.Mode, req.BoardID, req.BossID, req.HeroID, req.DeckID)
 	if err == nil {
 		rm.EnablePrep = req.EnablePrep
+		rm.CustomPVE = customTpl
 		if req.BanSlots > 0 && req.BanSlots <= 3 {
 			rm.BanSlots = req.BanSlots
 			rm.EnablePrep = true
@@ -1915,6 +1997,7 @@ type battleCreateReq struct {
 	FillAIOpponent    bool                 `json:"fill_ai_opponent"`
 	SettleCallbackURL string               `json:"settle_callback_url"`
 	CombatBonus       int                  `json:"combat_bonus"`
+	CustomPVE         *CustomPVETemplate   `json:"custom_pve,omitempty"`
 	Players           []battleCreatePlayer `json:"players"`
 }
 
@@ -2001,6 +2084,7 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 		FillAIOpponent:    fillAI,
 		SettleCallbackURL: callbackBaseURL,
 		CombatBonus:       0,
+		CustomPVE:         rm.CustomPVE,
 		Players:           playersPayload,
 	}
 	s.mu.Unlock()
@@ -2420,7 +2504,12 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 
 	now := s.nowFn()
 	wk := fairplay.WeekBucket(now)
+	today := dayBucket(now)
 	curSeason := fairplay.CurrentSeasonBadge(now)
+	isCustomPVERoom := false
+	if rm := s.roomsByID[req.RoomID]; rm != nil && rm.CustomPVE != nil {
+		isCustomPVERoom = true
+	}
 	results := make([]SettlePlayerResult, 0, len(req.Players))
 
 	for _, pr := range req.Players {
@@ -2457,6 +2546,29 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 			jadeGain = 60
 			passXP = 130
 			seasonPts = 4
+		}
+		// Anti-farm cap for custom PVE templates so low-HP workshop bosses cannot exploit jade farming.
+		if isCustomPVERoom {
+			if p.CustomPVEDayBucket != today {
+				p.CustomPVEDayBucket = today
+				p.CustomPVERewardRuns = 0
+			}
+			if p.CustomPVERewardRuns >= MaxCustomPVERewardPerDay {
+				jadeGain = 0
+				passXP = 0
+				seasonPts = 0
+			} else {
+				p.CustomPVERewardRuns++
+				if jadeGain > CustomPVEMaxJadePerMatch {
+					jadeGain = CustomPVEMaxJadePerMatch
+				}
+				if passXP > 40 {
+					passXP = 40
+				}
+				if seasonPts > 1 {
+					seasonPts = 1
+				}
+			}
 		}
 		// Firework celebration soft weekly cap (prevents AFK farming while rewarding social play)
 		if p.FireworkWeek != wk {

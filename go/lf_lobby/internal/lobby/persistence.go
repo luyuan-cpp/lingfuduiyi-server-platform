@@ -12,6 +12,8 @@ type persistedState struct {
 	SavedAt          time.Time                        `json:"saved_at"`
 	Players          map[string]*PlayerAccount        `json:"players"`
 	ProcessedReceipt map[string]string                `json:"processed_receipts"`
+	ReceiptGrants    map[string]*ReceiptGrantRecord   `json:"receipt_grants,omitempty"`
+	PVETemplates     map[string]*CustomPVETemplate    `json:"pve_templates,omitempty"`
 	SettledRooms     map[string]*SettleResponse       `json:"settled_rooms"`
 	Mails            map[string][]*MailMessage        `json:"mails"`
 	Friends          map[string][]string              `json:"friends"`
@@ -31,6 +33,8 @@ func (s *Service) SaveSnapshot() error {
 		SavedAt:          time.Now().UTC(),
 		Players:          s.players,
 		ProcessedReceipt: s.processedReceipts,
+		ReceiptGrants:    s.receiptGrants,
+		PVETemplates:     s.pveTemplates,
 		SettledRooms:     s.settledRooms,
 		Mails:            s.mails,
 		Friends:          s.friends,
@@ -97,6 +101,12 @@ func (s *Service) loadSnapshot() error {
 	}
 	if snap.ProcessedReceipt != nil {
 		s.processedReceipts = snap.ProcessedReceipt
+	}
+	if snap.ReceiptGrants != nil {
+		s.receiptGrants = snap.ReceiptGrants
+	}
+	if snap.PVETemplates != nil {
+		s.pveTemplates = snap.PVETemplates
 	}
 	if snap.SettledRooms != nil {
 		s.settledRooms = snap.SettledRooms

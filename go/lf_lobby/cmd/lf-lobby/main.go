@@ -33,15 +33,32 @@ func main() {
 		log.Fatalf("LF_ENV=production refuses weak/default LF_SHARED_SECRET (must be >=24 chars, non-dev)")
 	}
 
+	authMode := strings.ToLower(envOr("LF_AUTH_MODE", envOr("DAO_AUTH_MODE", "sandbox")))
+	payMode := strings.ToLower(envOr("LF_PAY_MODE", envOr("DAO_PAY_MODE", "")))
+	allowPaySandbox := strings.EqualFold(envOr("LF_PAYMENT_ALLOW_SANDBOX", "false"), "true") || payMode == "sandbox"
+	if payMode == "prod" {
+		allowPaySandbox = false
+	}
+
 	cfg := lobby.Config{
-		Env:               env,
-		BattleInternalURL: envOr("LF_BATTLE_INTERNAL_URL", "http://127.0.0.1:19400"),
-		BattlePublicWSURL: envOr("LF_BATTLE_PUBLIC_WS_URL", "ws://127.0.0.1:19400"),
-		SharedSecret:      secret,
-		StateFile:         envOr("LF_STATE_FILE", ""),
+		Env:                env,
+		BattleInternalURL:  envOr("LF_BATTLE_INTERNAL_URL", "http://127.0.0.1:19400"),
+		BattlePublicWSURL:  envOr("LF_BATTLE_PUBLIC_WS_URL", "ws://127.0.0.1:19400"),
+		SharedSecret:       secret,
+		StateFile:          envOr("LF_STATE_FILE", ""),
+		ChinaNoISBNHideIAP: strings.EqualFold(envOr("LF_CHINA_NO_ISBN_HIDE_IAP", "false"), "true"),
+		AuthConfig: lobby.AuthConfig{
+			Mode:            authMode,
+			WeChatAppID:     envOr("LF_WECHAT_APPID", ""),
+			WeChatAppSecret: envOr("LF_WECHAT_APPSECRET", ""),
+			DouyinAppID:     envOr("LF_DOUYIN_APPID", ""),
+			DouyinAppSecret: envOr("LF_DOUYIN_APPSECRET", ""),
+			SteamWebAPIKey:  envOr("LF_STEAM_WEB_API_KEY", ""),
+			SteamAppID:      envOr("LF_STEAM_APP_ID", ""),
+		},
 		PaymentConfig: payment.Config{
 			Env:               env,
-			AllowSandbox:      strings.EqualFold(envOr("LF_PAYMENT_ALLOW_SANDBOX", "false"), "true"),
+			AllowSandbox:      allowPaySandbox,
 			PartnerHMACSecret: envOr("LF_PAYMENT_SIGNING_SECRET", ""),
 			WeChatPayAppKey:   envOr("LF_WECHAT_PAY_APPKEY", ""),
 			DouyinPaySalt:     envOr("LF_DOUYIN_PAY_SALT", ""),
