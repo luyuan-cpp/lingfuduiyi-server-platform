@@ -74,6 +74,36 @@ var FairRotationModes = []RotationModeDef{
 		UsesFreePreset: true, Ranked: false,
 		Summary: "1-5人公平秘境共斗：击败首领同时必须保住被诅咒的回春护卫不被AOE误杀，精准点杀破局。",
 	},
+	{
+		ID: "draft_ghost", Name: "云游试剑·现开异步镜像", Kind: "pvp_async", MinPlayers: 1, MaxPlayers: 1,
+		UsesFreePreset: false, Ranked: false,
+		Summary: "零收藏壁垒15轮三选一现开构筑，匹配同胜场真实玩家快照镜像；随时暂停、明天续打，7胜通关/3命制。",
+	},
+	{
+		ID: "async_ghost", Name: "异步镜像天梯", Kind: "pvp_async", MinPlayers: 1, MaxPlayers: 1,
+		UsesFreePreset: false, Ranked: false,
+		Summary: "自带本命构筑随时挑战同胜场真人镜像快照，零等待、零烧绳、随时切后台不掉线。",
+	},
+	{
+		ID: "landlord_1v2", Name: "1v2 掌教斗地主", Kind: "pvp_social", MinPlayers: 1, MaxPlayers: 3,
+		UsesFreePreset: false, Ranked: false,
+		Summary: "1名45血+1灵气掌教大仙对抗2名联手小道士（缺位自动补AI），国民级开黑轻竞技。",
+	},
+	{
+		ID: "duo_2v2", Name: "2v2 双人组排对抗", Kind: "pvp_social", MinPlayers: 1, MaxPlayers: 4,
+		UsesFreePreset: false, Ranked: false,
+		Summary: "双人组队同阵营互奶免误伤，对抗敌方2人组合（1-3人开局自动补AI），好友开黑零门槛。",
+	},
+	{
+		ID: "blitz_sync", Name: "3分钟同步极速·立誓倍筹", Kind: "pvp_blitz", MinPlayers: 1, MaxPlayers: 2,
+		UsesFreePreset: false, Ranked: false,
+		Summary: "20血6回合双方同步出牌无等待，快速灵气曲线（2→10），支持「立誓倍筹」心理翻倍博弈，3分钟必分胜负。",
+	},
+	{
+		ID: "puzzle_lab", Name: "残局破阵解谜（+6位自出题）", Kind: "pve_puzzle", MinPlayers: 1, MaxPlayers: 1,
+		UsesFreePreset: true, Ranked: false,
+		Summary: "无时限、零体力、无限免费重开的道家残局解谜库，支持6位分享码玩家自制残局互相出题。",
+	},
 }
 
 var SocialCelebrations = []SocialCelebrationDef{

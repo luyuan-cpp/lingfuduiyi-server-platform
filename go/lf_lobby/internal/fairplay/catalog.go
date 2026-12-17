@@ -222,6 +222,9 @@ func Validate() error {
 	if err := ValidateMetaAdditions(); err != nil {
 		return err
 	}
+	if err := ValidatePuzzles(); err != nil {
+		return err
+	}
 	return nil
 }
 

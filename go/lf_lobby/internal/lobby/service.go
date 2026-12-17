@@ -128,6 +128,8 @@ type PlayerAccount struct {
 	PacksOpened         int                     `json:"packs_opened"`
 	TutorialClearedMask int                     `json:"tutorial_cleared_mask"`
 	Tower               *TowerProgress          `json:"tower,omitempty"`
+	Draft               *DraftRun               `json:"draft,omitempty"`
+	ClearedPuzzles      map[string]bool         `json:"cleared_puzzles,omitempty"`
 }
 
 func (p *PlayerAccount) ensureMaps() {
@@ -145,6 +147,9 @@ func (p *PlayerAccount) ensureMaps() {
 	}
 	if p.UnlockedBadges == nil {
 		p.UnlockedBadges = map[string]bool{}
+	}
+	if p.ClearedPuzzles == nil {
+		p.ClearedPuzzles = map[string]bool{}
 	}
 	if p.Rating <= 0 {
 		p.Rating = fairplay.DefaultPlayerRating
@@ -195,11 +200,16 @@ type LobbyRoom struct {
 	EnablePrep      bool                 `json:"enable_prep"`
 	BanSlots        int                  `json:"ban_slots"` // 0..3
 	HostFormationID string               `json:"host_formation_id"`
-	TowerFloor      int                  `json:"tower_floor"`
-	TowerRunID      int                  `json:"tower_run_id"`
-	TowerWeekBucket int                  `json:"tower_week_bucket"`
-	TowerSigilIDs   []string             `json:"tower_sigil_ids"`
-	WeeklyAffix     fairplay.WeeklyAffix `json:"weekly_affix"`
+	TowerFloor          int                  `json:"tower_floor"`
+	TowerRunID          int                  `json:"tower_run_id"`
+	TowerWeekBucket     int                  `json:"tower_week_bucket"`
+	TowerSigilIDs       []string             `json:"tower_sigil_ids"`
+	RefinedCardIDs      []string             `json:"refined_card_ids,omitempty"`
+	OverrideDeckCardIDs []string             `json:"override_deck_card_ids,omitempty"`
+	DraftRunID          int                  `json:"draft_run_id,omitempty"`
+	GhostOpponent       *battleGhostOpponent `json:"ghost_opponent,omitempty"`
+	Puzzle              *battlePuzzleSpec    `json:"puzzle,omitempty"`
+	WeeklyAffix         fairplay.WeeklyAffix `json:"weekly_affix"`
 	CustomPVE       *CustomPVETemplate   `json:"custom_pve,omitempty"`
 	Members         []RoomMember         `json:"members"`
 	PartyResonance  PartyVisualResonance `json:"party_resonance"`
@@ -264,6 +274,8 @@ type Service struct {
 	friendRequests    map[string][]*FriendRequest
 	chatMessages      map[string][]*ChatMessage
 	towerLeaderboard  map[int][]TowerLeaderboardEntry
+	ghostPool         map[int][]GhostSnapshot
+	customPuzzles     map[string]*CustomPuzzle
 	rateMu            sync.Mutex
 	rateBuckets       map[string]*rateBucket
 }
@@ -300,6 +312,8 @@ func NewService(cfg Config) (*Service, error) {
 		friendRequests:    map[string][]*FriendRequest{},
 		chatMessages:      map[string][]*ChatMessage{},
 		towerLeaderboard:  map[int][]TowerLeaderboardEntry{},
+		ghostPool:         map[int][]GhostSnapshot{},
+		customPuzzles:     map[string]*CustomPuzzle{},
 		rateBuckets:       map[string]*rateBucket{},
 	}
 	if err := s.loadSnapshot(); err != nil {
@@ -348,7 +362,14 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/tower/start", s.handleTowerStart)
 	mux.HandleFunc("/api/v1/tower/launch_floor", s.handleTowerLaunchFloor)
 	mux.HandleFunc("/api/v1/tower/pick_sigil", s.handleTowerPickSigil)
+	mux.HandleFunc("/api/v1/tower/deck_action", s.handleTowerDeckAction)
 	mux.HandleFunc("/api/v1/tower/leaderboard", s.handleTowerLeaderboard)
+	mux.HandleFunc("/api/v1/draft/state", s.handleDraftState)
+	mux.HandleFunc("/api/v1/draft/start", s.handleDraftStart)
+	mux.HandleFunc("/api/v1/draft/pick", s.handleDraftPick)
+	mux.HandleFunc("/api/v1/draft/launch_battle", s.handleDraftLaunchBattle)
+	mux.HandleFunc("/api/v1/puzzles", s.handlePuzzles)
+	mux.HandleFunc("/api/v1/puzzles/launch", s.handlePuzzleLaunch)
 	mux.HandleFunc("/api/v1/friends/request", s.handleFriendRequest)
 	mux.HandleFunc("/api/v1/friends/respond", s.handleFriendRespond)
 	mux.HandleFunc("/api/v1/friends/list", s.handleFriendsList)
@@ -1712,15 +1733,16 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 		mode = "coop_raid"
 	}
 	switch mode {
-	case "coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue", "wuxing_tower":
+	case "coop_raid", "duel_pvp", "arena_table", "tutorial", "stance_shift", "escort_rescue", "wuxing_tower",
+		"draft_ghost", "async_ghost", "landlord_1v2", "duo_2v2", "blitz_sync", "puzzle_lab":
 	default:
 		return nil, fmt.Errorf("unsupported mode: %s", mode)
 	}
 	if boardID == "" {
 		boardID = "board-01"
 	}
-	// Check DLC board entitlement (host ownership unlocks for entire 1-5 squad; tower & tutorial stay 100% free!)
-	if mode != "wuxing_tower" && mode != "tutorial" {
+	// Check DLC board entitlement (host ownership unlocks for entire 1-5 squad; tower, tutorial, draft & puzzle stay 100% free!)
+	if mode != "wuxing_tower" && mode != "tutorial" && mode != "draft_ghost" && mode != "async_ghost" && mode != "puzzle_lab" {
 		for _, bd := range fairplay.AllBoards {
 			if bd.ID == boardID && bd.DLCID != "" && !host.OwnedItems[bd.DLCID] {
 				return nil, fmt.Errorf("board %s requires host DLC %s", boardID, bd.DLCID)
@@ -1750,9 +1772,14 @@ func (s *Service) createRoomLocked(host *PlayerAccount, mode, boardID, bossID, h
 	}
 
 	maxP := fairplay.MaxRoomPlayers // 5 elastic max!
-	if mode == "duel_pvp" || mode == "stance_shift" {
+	switch mode {
+	case "duel_pvp", "stance_shift", "blitz_sync":
 		maxP = 2
-	} else if mode == "tutorial" {
+	case "landlord_1v2":
+		maxP = 3
+	case "duo_2v2":
+		maxP = 4
+	case "tutorial", "draft_ghost", "async_ghost", "puzzle_lab":
 		maxP = 1
 	}
 
@@ -1968,6 +1995,8 @@ type battleCreatePlayer struct {
 	Nickname    string   `json:"nickname"`
 	HeroID      string   `json:"hero_id"`
 	Faction     string   `json:"faction"`
+	Team        string   `json:"team,omitempty"`
+	Role        string   `json:"role,omitempty"`
 	SealID      string   `json:"seal_id"`
 	FormationID string   `json:"formation_id"`
 	CardFrameID string   `json:"card_frame_id"`
@@ -1990,6 +2019,10 @@ type battleCreateReq struct {
 	TowerRunID        int                  `json:"tower_run_id"`
 	TowerWeekBucket   int                  `json:"tower_week_bucket"`
 	TowerSigilIDs     []string             `json:"tower_sigil_ids"`
+	RefinedCardIDs    []string             `json:"refined_card_ids,omitempty"`
+	DraftRunID        int                  `json:"draft_run_id,omitempty"`
+	GhostOpponent     *battleGhostOpponent `json:"ghost_opponent,omitempty"`
+	Puzzle            *battlePuzzleSpec    `json:"puzzle,omitempty"`
 	WeeklyAffixID     string               `json:"weekly_affix_id"`
 	WeeklyAffixName   string               `json:"weekly_affix_name"`
 	SharedBoardTheme  string               `json:"shared_board_theme"`
@@ -2049,11 +2082,32 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 		if rm.Mode == "stance_shift" || rm.Mode == "escort_rescue" {
 			deckIDs = fairplay.StarterDecks[faction]
 		}
+		if len(rm.OverrideDeckCardIDs) > 0 && i == 0 {
+			deckIDs = rm.OverrideDeckCardIDs
+		}
+		team, role := "", ""
+		if rm.Mode == "landlord_1v2" {
+			if i == 0 {
+				team = "A"
+				role = "landlord"
+			} else {
+				team = "B"
+				role = "challenger"
+			}
+		} else if rm.Mode == "duo_2v2" {
+			if i < 2 {
+				team = "A"
+			} else {
+				team = "B"
+			}
+		}
 		playersPayload = append(playersPayload, battleCreatePlayer{
 			PlayerID:    m.PlayerID,
 			Nickname:    m.Nickname,
 			HeroID:      m.HeroID,
 			Faction:     faction,
+			Team:        team,
+			Role:        role,
 			SealID:      sealID,
 			FormationID: formID,
 			CardFrameID: cardFrame,
@@ -2063,7 +2117,10 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 			BattleToken: m.BattleToken,
 		})
 	}
-	fillAI := rm.Mode == "tutorial" || ((rm.Mode == "duel_pvp" || rm.Mode == "stance_shift") && len(rm.Members) == 1)
+	fillAI := rm.Mode == "tutorial" ||
+		((rm.Mode == "duel_pvp" || rm.Mode == "stance_shift" || rm.Mode == "blitz_sync") && len(rm.Members) == 1) ||
+		(rm.Mode == "landlord_1v2" && len(rm.Members) < 3) ||
+		(rm.Mode == "duo_2v2" && len(rm.Members) < 4)
 	bReq := battleCreateReq{
 		RoomID:            rm.RoomID,
 		RoomCode:          rm.RoomCode,
@@ -2077,6 +2134,10 @@ func (s *Service) startBattleRoom(rm *LobbyRoom, callbackBaseURL string) error {
 		TowerRunID:        rm.TowerRunID,
 		TowerWeekBucket:   rm.TowerWeekBucket,
 		TowerSigilIDs:     rm.TowerSigilIDs,
+		RefinedCardIDs:    rm.RefinedCardIDs,
+		DraftRunID:        rm.DraftRunID,
+		GhostOpponent:     rm.GhostOpponent,
+		Puzzle:            rm.Puzzle,
 		WeeklyAffixID:     rm.WeeklyAffix.ID,
 		WeeklyAffixName:   rm.WeeklyAffix.Name,
 		SharedBoardTheme:  rm.PartyResonance.SharedBoardTheme,
@@ -2476,6 +2537,9 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 		TowerFloor      int    `json:"tower_floor"`
 		TowerRunID      int    `json:"tower_run_id"`
 		TowerWeekBucket int    `json:"tower_week_bucket"`
+		DraftRunID      int    `json:"draft_run_id"`
+		VowMultiplier   int    `json:"vow_multiplier"`
+		PuzzleID        string `json:"puzzle_id"`
 		Players         []struct {
 			PlayerID      string `json:"player_id"`
 			Won           bool   `json:"won"`
@@ -2539,6 +2603,14 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 		if req.Mode == "wuxing_tower" && pr.Won && req.TowerFloor >= 1 && req.TowerFloor <= fairplay.TowerMaxFloors {
 			s.applyTowerFloorClearLocked(p, req.TowerWeekBucket, req.TowerRunID, req.TowerFloor, req.Turns, now)
 		}
+		// Draft Arena & Async Ghost Mirror progression (7 wins / 3 lives)
+		if req.Mode == "draft_ghost" || req.Mode == "async_ghost" {
+			s.applyDraftSettlementLocked(p, req.DraftRunID, pr.Won)
+		}
+		// Zero-stamina Puzzle Lab first-clear reward & community clear tracking
+		if req.Mode == "puzzle_lab" && pr.Won && req.PuzzleID != "" {
+			s.applyPuzzleClearLocked(p, req.PuzzleID)
+		}
 		jadeGain := 35
 		passXP := 80
 		seasonPts := 2
@@ -2546,6 +2618,17 @@ func (s *Service) handleMatchSettle(w http.ResponseWriter, r *http.Request) {
 			jadeGain = 60
 			passXP = 130
 			seasonPts = 4
+		}
+		// Blitz Sync "立誓倍筹" fun progression bonus (capped 2x XP/season pts, zero P2W)
+		if req.Mode == "blitz_sync" && req.VowMultiplier >= 2 {
+			mult := 2
+			if req.VowMultiplier >= 4 {
+				mult = 3
+			}
+			if pr.Won {
+				passXP = (passXP * mult) / 2
+				seasonPts += mult
+			}
 		}
 		// Anti-farm cap for custom PVE templates so low-HP workshop bosses cannot exploit jade farming.
 		if isCustomPVERoom {

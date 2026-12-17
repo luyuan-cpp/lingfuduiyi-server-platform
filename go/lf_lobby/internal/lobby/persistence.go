@@ -20,6 +20,8 @@ type persistedState struct {
 	FriendRequests   map[string][]*FriendRequest      `json:"friend_requests"`
 	ChatMessages     map[string][]*ChatMessage        `json:"chat_messages"`
 	TowerLeaderboard map[int][]TowerLeaderboardEntry  `json:"tower_leaderboard"`
+	GhostPool        map[int][]GhostSnapshot          `json:"ghost_pool,omitempty"`
+	CustomPuzzles    map[string]*CustomPuzzle         `json:"custom_puzzles,omitempty"`
 }
 
 // SaveSnapshot atomically writes lobby state via temp file + fsync + rename.
@@ -41,6 +43,8 @@ func (s *Service) SaveSnapshot() error {
 		FriendRequests:   s.friendRequests,
 		ChatMessages:     s.chatMessages,
 		TowerLeaderboard: s.towerLeaderboard,
+		GhostPool:        s.ghostPool,
+		CustomPuzzles:    s.customPuzzles,
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	s.mu.RUnlock()
@@ -125,6 +129,12 @@ func (s *Service) loadSnapshot() error {
 	}
 	if snap.TowerLeaderboard != nil {
 		s.towerLeaderboard = snap.TowerLeaderboard
+	}
+	if snap.GhostPool != nil {
+		s.ghostPool = snap.GhostPool
+	}
+	if snap.CustomPuzzles != nil {
+		s.customPuzzles = snap.CustomPuzzles
 	}
 	return nil
 }

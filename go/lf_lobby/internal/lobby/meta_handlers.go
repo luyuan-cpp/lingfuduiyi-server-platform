@@ -24,6 +24,11 @@ type TowerProgress struct {
 	RunTotalTurns        int      `json:"run_total_turns"`
 	ActiveSigilIDs       []string `json:"active_sigil_ids"`
 	PendingOfferSigilIDs []string `json:"pending_offer_sigil_ids"`
+	RunDeckCardIDs       []string `json:"run_deck_card_ids"`
+	RefinedCardIDs       []string `json:"refined_card_ids"`
+	PendingCardOffers    []string `json:"pending_card_offers"`
+	DeckActionAvailable  bool     `json:"deck_action_available"`
+	RemovedCount         int      `json:"removed_count"`
 	WeeklyClearedMask    int      `json:"weekly_cleared_mask"`
 	WeeklyBestFloor      int      `json:"weekly_best_floor"`
 	WeeklyBestTurns      int      `json:"weekly_best_turns"`
@@ -151,6 +156,9 @@ func (s *Service) syncTowerLocked(p *PlayerAccount, now time.Time) *TowerProgres
 			RunTotalTurns:        0,
 			ActiveSigilIDs:       []string{},
 			PendingOfferSigilIDs: []string{},
+			RunDeckCardIDs:       []string{},
+			RefinedCardIDs:       []string{},
+			PendingCardOffers:    []string{},
 			WeeklyClearedMask:    0,
 			WeeklyBestFloor:      0,
 			WeeklyBestTurns:      0,
@@ -161,6 +169,15 @@ func (s *Service) syncTowerLocked(p *PlayerAccount, now time.Time) *TowerProgres
 	}
 	if p.Tower.PendingOfferSigilIDs == nil {
 		p.Tower.PendingOfferSigilIDs = []string{}
+	}
+	if p.Tower.RunDeckCardIDs == nil {
+		p.Tower.RunDeckCardIDs = []string{}
+	}
+	if p.Tower.RefinedCardIDs == nil {
+		p.Tower.RefinedCardIDs = []string{}
+	}
+	if p.Tower.PendingCardOffers == nil {
+		p.Tower.PendingCardOffers = []string{}
 	}
 	return p.Tower
 }
@@ -211,6 +228,15 @@ func (s *Service) applyTowerFloorClearLocked(p *PlayerAccount, wk, runID, floor,
 	}
 	if floor < fairplay.TowerMaxFloors {
 		tw.PendingOfferSigilIDs = deterministicTowerOffers(p.PlayerID, wk, runID, floor, tw.ActiveSigilIDs)
+		faction := "f01"
+		for _, dk := range p.Decks {
+			if dk.DeckID == p.ActiveDeckID {
+				faction = dk.Faction
+				break
+			}
+		}
+		tw.PendingCardOffers = deterministicTowerCardOffers(p.PlayerID, wk, runID, floor, faction)
+		tw.DeckActionAvailable = true
 	} else {
 		// Completed all 10 floors!
 		tw.RunActive = false
@@ -315,6 +341,11 @@ func (s *Service) handleTowerStart(w http.ResponseWriter, r *http.Request) {
 	tw.RunTotalTurns = 0
 	tw.ActiveSigilIDs = []string{}
 	tw.PendingOfferSigilIDs = []string{}
+	tw.RunDeckCardIDs = buildTowerStarterDeck(p)
+	tw.RefinedCardIDs = []string{}
+	tw.PendingCardOffers = []string{}
+	tw.DeckActionAvailable = false
+	tw.RemovedCount = 0
 	copyTw := *tw
 	s.mu.Unlock()
 	_ = s.SaveSnapshot()
@@ -354,13 +385,21 @@ func (s *Service) handleTowerLaunchFloor(w http.ResponseWriter, r *http.Request)
 		tw.RunTotalTurns = 0
 		tw.ActiveSigilIDs = []string{}
 		tw.PendingOfferSigilIDs = []string{}
+		tw.RunDeckCardIDs = buildTowerStarterDeck(p)
+		tw.RefinedCardIDs = []string{}
+		tw.PendingCardOffers = []string{}
+		tw.DeckActionAvailable = false
+		tw.RemovedCount = 0
+	}
+	if len(tw.RunDeckCardIDs) == 0 {
+		tw.RunDeckCardIDs = buildTowerStarterDeck(p)
 	}
 	if len(tw.PendingOfferSigilIDs) > 0 {
 		s.mu.Unlock()
 		writeErr(w, http.StatusConflict, "pending_sigil_choice", "pick one of the 3 offered sigils before entering the next floor")
 		return
 	}
-	// Server-authoritative floor, run_id, week_bucket, and run-only sigils (never trusted from client!)
+	// Server-authoritative floor, run_id, week_bucket, run-only sigils & deckbuilder deck (never trusted from client!)
 	boardID, bossID := towerBoardAndBossForFloor(tw.CurrentFloor)
 	rm, err := s.createRoomLocked(p, "wuxing_tower", boardID, bossID, "", p.ActiveDeckID)
 	if err != nil {
@@ -372,6 +411,8 @@ func (s *Service) handleTowerLaunchFloor(w http.ResponseWriter, r *http.Request)
 	rm.TowerRunID = tw.RunID
 	rm.TowerWeekBucket = tw.WeekBucket
 	rm.TowerSigilIDs = append([]string(nil), tw.ActiveSigilIDs...)
+	rm.OverrideDeckCardIDs = append([]string(nil), tw.RunDeckCardIDs...)
+	rm.RefinedCardIDs = append([]string(nil), tw.RefinedCardIDs...)
 	s.mu.Unlock()
 
 	if err := s.startBattleRoom(rm, cbURL); err != nil {
